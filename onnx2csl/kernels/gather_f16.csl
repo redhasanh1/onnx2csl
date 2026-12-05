@@ -1,0 +1,81 @@
+// gather_f16.csl — on-PE embedding-lookup Gather (data_const mode). v1.65 Day 12.
+//
+// y[n] = data[indices[n]]   for n in 0..N
+//
+// Use case: transformer input embedding. `data` is the [V, D] embedding
+// table (staged once at session load, never re-transferred). `indices`
+// is the per-call token-ID array (typically [seq_len] u32). `y` is the
+// per-call output [N, D] f16 — fed directly into the next on-PE step
+// without a host roundtrip.
+//
+// Single-PE variant: entire embedding table lives on one PE. Storage
+// budget = (V*D + N*D)*2 + N*4 bytes; must fit 48 KB SRAM. Multi-PE
+// row-shard (V split across PEs) is Day 13+ work.
+//
+// Algorithm:
+//   for n in 0..N:
+//     idx = indices[n]
+//     src_off = idx * D
+//     dst_off = n   * D
+//     y[dst_off : dst_off + D] = data[src_off : src_off + D]
+//
+// Uses @mov16 over a runtime-base DSD on both sides. Each row copy
+// completes in roughly D/4 cycles (16-bit data path, 4-elements/cycle).
+//
+// I/O contract:
+//   indices: [N] u32 (token IDs; runtime input)
+//   data:    [V * D] f16 (embedding table; staged at load, persistent)
+//   y:       [N * D] f16 (per-call output)
+
+param memcpy_params;
+
+param V: i32;   // vocab size  (i32 so V*D doesn't overflow i16 at vocab >= 512)
+param D: i16;   // embedding dim per token
+param N: i16;   // max indices per call
+
+const VD: i32 = V * @as(i32, D);
+const ND: i32 = @as(i32, N) * @as(i32, D);
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var data:    [VD] f16 align(16);
+var indices: [N]  u32 align(16);
+var y:       [ND] f16 align(16);
+
+var data_ptr:    [*]f16 = &data;
+var indices_ptr: [*]u32 = &indices;
+var y_ptr:       [*]f16 = &y;
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  for (@range(i16, N)) |n| {
+    const idx: i32 = @as(i32, indices[n]);
+    const src_off: i32 = idx * @as(i32, D);
+    const dst_off: i32 = @as(i32, n) * @as(i32, D);
+    const src_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &data[src_off], .extent = D });
+    const dst_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y[dst_off],    .extent = D });
+    @mov16(dst_dsd, src_dsd);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(data_ptr,    "data");
+  @export_symbol(indices_ptr, "indices");
+  @export_symbol(y_ptr,       "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

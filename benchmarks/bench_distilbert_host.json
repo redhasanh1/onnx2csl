@@ -1,0 +1,13 @@
+{
+  "build": "build_distilbert_v161",
+  "host_only": true,
+  "n_inferences": 4,
+  "cold_us": 6626447.0,
+  "warm_us": [
+    6410384.0,
+    6411697.0,
+    6442263.7
+  ],
+  "warm_mean_us": 6421448.233333333,
+  "speedup_cold_over_warm_mean": 1.0319240705862163
+}

@@ -1,0 +1,77 @@
+// dwconv.csl — depthwise Conv2d kernel.
+//
+// One PE per channel: each PE owns a single [kh*kw] filter and a
+// scalar bias, and computes one output channel per launch. There is
+// NO cross-PE communication — depthwise convolution is by definition
+// per-channel, so each PE's output IS the layer output for that
+// channel.
+//
+// Per-call host I/O:
+//   * memcpy_h2d_rowbcast(x, ...): each PE receives the same patch?
+//     NO — depthwise has DIFFERENT input data per channel. The host
+//     does im2col + per-channel slice and uses memcpy_h2d (NOT
+//     rowbcast) so each PE gets its own [kh*kw] patch slice.
+//   * launch main()
+//   * memcpy_d2h(y, ...): one f32 scalar per PE, host gathers into
+//     [C, oh, ow] over the spatial loop.
+//
+// Same v1.16 always-on TSC profiler as gemm.csl.
+
+param memcpy_params;
+
+param K: i16;  // kh * kw — per-PE filter and patch length
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var W: [K]f32;        // per-PE filter, staged once via memcpy_h2d
+var b: [1]f32;        // per-PE bias scalar (1-element array for memcpy compatibility)
+var x: [K]f32;        // per-PE patch slice, streamed per-call
+var y: [1]f32;        // per-PE output scalar
+var scratch: [K]f32;  // v1.20: scratch for W*x elementwise; reduced to acc
+
+var W_ptr: [*]f32 = &W;
+var b_ptr: [*]f32 = &b;
+var x_ptr: [*]f32 = &x;
+var y_ptr: [*]f32 = &y;
+
+// DSDs over the K-extent vectors. v1.20 uses fmuls + fadds-reduce
+// instead of a scalar accumulator loop: ~2x faster at K=9 because
+// each DSD op has fixed setup overhead amortized across K elements
+// instead of per-iteration scalar overhead.
+const W_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &W,       .extent = K });
+const x_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &x,       .extent = K });
+const scratch_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scratch, .extent = K });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // scratch = W * x (elementwise, K-extent vector multiply)
+  @fmuls(scratch_dsd, W_dsd, x_dsd);
+  // acc = b + sum(scratch) — same trick LayerNorm uses for reductions
+  // (no fmacs-into-scalar form; need the explicit reduce after the mul).
+  var acc: f32 = b[0];
+  @fadds(&acc, acc, scratch_dsd);
+  y[0] = acc;
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W_ptr, "W");
+  @export_symbol(b_ptr, "b");
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

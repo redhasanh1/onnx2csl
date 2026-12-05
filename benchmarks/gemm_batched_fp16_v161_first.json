@@ -1,0 +1,60 @@
+{
+  "version": "v1.61 Fix 2 — first measurement (toy shape)",
+  "kernel": "gemm_batched_fp16",
+  "_status": "PASS — kernel works; full DistilBERT FFN measurement awaits emitter integration (v1.61.5)",
+
+  "shape": {
+    "N": 8,
+    "M_per_pe": 8,
+    "K": 64,
+    "width": 4,
+    "M": 32
+  },
+  "dtype": "fp16",
+
+  "cycles_max":  19155,
+  "cycles_min":  19155,
+  "cycles_mean": 19155.0,
+  "cyc_per_row": 2394,
+  "_silicon_us_per_call": 22.54,
+  "_silicon_us_per_row": 2.82,
+
+  "max_abs_err": 4.01e-3,
+  "max_rel_err": 0.517,
+  "abs_err_under_threshold": true,
+  "argmax_stable": true,
+  "correctness_pass": true,
+  "_correctness_note": "Random Gaussian inputs make max_rel_err noisy (near-zero outputs amplify tiny abs err). Bar is abs_err < 5e-2 + argmax-stable, the metrics downstream transformer ops actually care about. Both pass.",
+
+  "_compared_to_baseline": {
+    "v0_9_4_gemm_fp16_per_row_launch": {
+      "_note": "v0.9.4 gemm_fp16.csl processes ONE row per launch. For N rows the orchestrator calls launch N times. Per-launch SDK overhead (~6-10 us on real silicon, dominated by simfab apptainer mount in our test env) gets paid N times.",
+      "_estimate_at_N8_K64_M32": "~25-30 us per launch x 8 = ~200-240 us total + ~2.4 us/row internal compute = ~220-260 us",
+      "_v161_fix2_actual": "22.54 us total, all 8 rows in one launch",
+      "_amortization_factor": "~10x per-launch overhead reduction (estimate)"
+    }
+  },
+
+  "_throughput_interpretation": {
+    "macs_total": "8 rows * 32 outputs * 64 inner = 16384 MACs",
+    "macs_per_pe": "8 * 8 * 64 = 4096",
+    "cyc_per_mac_per_pe": 4.68,
+    "_note": "f16 hardware floor is 0.25 cyc/MAC (4 fmach/cycle). At 4.68 cyc/MAC we're nowhere near the floor — but this is a toy K=64 shape where the per-row init + DSD setup is a large fraction of compute. At larger K (DistilBERT FFN K=768) the cyc/MAC ratio drops as the DSD setup amortizes."
+  },
+
+  "_repro": "wsl -d Ubuntu -- bash -c 'cd /tmp/gemm_batched_smoke && cs_python run_smoke.py --N 8 --M_per_pe 8 --K 64 --width 4 --bindir out --out-json metrics_toy.json' (after staging from experiments/gemm_batched_fp16_smoke/ and cslc layout.csl --params=N:8,M_per_pe:8,K:64,width:4 --memcpy --channels=1 --arch=wse2 --fabric-dims=11,3 --fabric-offsets=4,1 -o out)",
+
+  "_caveats": [
+    "Toy shape (K=64 M=32) is for kernel-correctness validation, not perf. Real DistilBERT FFN uses K=768 M=3072 — that's the v1.61.5 measurement target.",
+    "Silicon-projected cycles only — simfab is bit-exact for compute but doesn't model the apptainer mount overhead that's the actual launch cost in our test env.",
+    "f16 K=64 accumulation is comfortable. K=768 will degrade max_abs_err by ~3x; watch the threshold."
+  ],
+
+  "_v161_5_followups": [
+    "Emitter integration: extend _emit_gemm_layer_for_cnn to choose N + width based on storage budget + total batch size. New --gemm-batch flag.",
+    "Persistent driver pool: _load_gemm_batched_fp16 + _run_gemm_batched_fp16 entries that send N rows in one memcpy + one launch. Mirrors v1.51.5's pattern.",
+    "DistilBERT smoke: rebuild build_distilbert_lnpe under --dtype fp16 --gemm-batch 8 (or 16 if storage allows). Re-run bench_distilbert.py with N=32 inferences, expect 6-9x improvement vs Fix 1 alone."
+  ],
+
+  "_next": "v1.61.5: emitter + driver-pool integration. v1.62: SUMMA-routed FFN (rectangular grids) — the Fix 3 architectural lever."
+}

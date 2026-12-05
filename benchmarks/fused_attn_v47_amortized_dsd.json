@@ -1,0 +1,22 @@
+{
+  "version": "v1.47",
+  "kernel": "fused_attention.csl + matmul.csl",
+  "change": "Replace per-iteration @get_dsd construction inside matmul loops with @increment_dsd_offset (gemm.csl:84 / gemm_fp16.csl:52 SDK pattern).",
+  "fused_attention_at_nq8_nk64_dk64_dv64": {
+    "v1_42_baseline_cycles": 27584,
+    "v1_47_cycles":          27110,
+    "delta_cycles":          -474,
+    "delta_pct":             -1.7,
+    "phases": {
+      "init":     {"v42": 1321,  "v47": 1321,  "delta":    0},
+      "Q_at_KT":  {"v42": 9806,  "v47": 9553,  "delta": -253},
+      "softmax":  {"v42": 5369,  "v47": 5369,  "delta":    0},
+      "p_at_V":   {"v42": 11118, "v47": 10867, "delta": -251}
+    },
+    "max_abs_err_vs_ref": 2.477e-07
+  },
+  "_diagnosis": "v1.42b profile flagged the matmul phases at 75.8% of cycles (~2.5 cyc/MAC). The per-k @get_dsd construction was costing ~4 cyc per call x 64 iters x 2 matmul phases = ~500 cyc total overhead. v1.47 collapsed this to one initial @get_dsd + 63 cheap @increment_dsd_offset operations per loop. Saved 474 cyc — matches the ~500 cyc estimate within noise.",
+  "_pattern_propagated": "Same @increment_dsd_offset rewrite applied to onnx2csl/kernels/matmul.csl (the v1.39 standalone MatMul). Not yet measured separately; expected similar ~2-3% cycle reduction at K=64 M=128.",
+  "_compared_to_v46_align": "v1.46 align(16) on the same kernel: +0.1% (cycle-neutral). v1.47 amortized-DSD: -1.7% (real win). Validates the v1.42b diagnosis that the bottleneck is loop overhead, not memory bandwidth.",
+  "_next": "v1.48+: even bigger amortization via mem4d_dsd with strided iteration (one DSD that covers the entire K loop, no @increment_dsd_offset between iters). Would target the per-iter overhead that remains even after v1.47."
+}

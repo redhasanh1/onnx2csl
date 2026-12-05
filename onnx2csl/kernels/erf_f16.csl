@@ -1,0 +1,140 @@
+// erf_f16.csl — on-PE polynomial Erf, mixed-precision variant. v1.52.
+//
+// Why mixed precision instead of full f16?
+//
+// The degree-11 odd polynomial we use to approximate Erf has
+// coefficients spanning roughly 4 orders of magnitude (c1 ≈ 1.13
+// down to c11 ≈ 5e-4). Most are normal in f16 (smallest normal
+// f16 ≈ 6.1e-5), so a full-f16 port would technically work for
+// Erf alone. But we want a uniform pattern with softmax_f16.csl
+// (whose exp coefficients DO underflow in f16: a9 ≈ 2.76e-6 is
+// subnormal and may flush) — and the cycle-count win from full
+// f16 in the polynomial body is small relative to the dominant
+// reduction/cast steps. Mixed precision is the conservative win.
+//
+// Design:
+//   - Storage at the host boundary: x: [D]f16, y: [D]f16
+//   - Polynomial accumulator + intermediate vectors: [D]f32
+//   - Coefficients: [D]f32 broadcast vectors, unchanged from erf.csl
+//   - Cast f16→f32 once on input, run the existing v1.32 Horner
+//     recurrence verbatim, cast f32→f16 once on output.
+//
+// What this buys us:
+//   - Halved host↔device transfer (2 B/elem vs 4 B/elem)
+//   - Cleaner pipeline when the upstream MatMul / LayerNorm
+//     produces f16: feed it directly into Erf without host
+//     f32 casts in between
+//   - Argmax-stable: f16 noise on the output is well below the
+//     downstream Softmax's argmax sensitivity
+//
+// What this does NOT buy:
+//   - Polynomial body cycle count is unchanged from erf.csl (v1.32:
+//     ~5k cyc at D=768). The f16 throughput win (4 fmach/cycle vs
+//     2 fmacs/cycle) only fires when both operands are f16 — our
+//     coefficients stay f32 broadcasts, so the bulk @fmuls/@fadds
+//     ops are unchanged.
+//
+// Per-PE storage at D=768:
+//   x[D]f16 + y[D]f16              = 3 KB
+//   x_f32[D]f32 + xsq[D]f32 + acc  = 9 KB
+//   6 × cN_vec[D]f32               = 18 KB
+//   total                          = 30 KB / 48 KB SRAM
+// (was 28 KB in erf.csl — +2 KB for the f16 I/O buffers.)
+
+param memcpy_params;
+
+param D: i16;
+param c1_bits:  u32;
+param c3_bits:  u32;
+param c5_bits:  u32;
+param c7_bits:  u32;
+param c9_bits:  u32;
+param c11_bits: u32;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Host-facing buffers (f16).
+var x: [D]f16 align(16);
+var y: [D]f16 align(16);
+
+// Internal compute buffers (f32).
+var x_f32: [D]f32 align(16);
+var xsq:   [D]f32 align(16);
+var acc:   [D]f32 align(16);
+
+// Coefficient broadcast vectors stay f32 — see header comment.
+var c1_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, c1_bits));
+var c3_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, c3_bits));
+var c5_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, c5_bits));
+var c7_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, c7_bits));
+var c9_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, c9_bits));
+var c11_vec: [D]f32 = @constants([D]f32, @bitcast(f32, c11_bits));
+
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const x_f32_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x_f32,   .extent = D });
+const xsq_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &xsq,     .extent = D });
+const acc_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &acc,     .extent = D });
+const c1_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &c1_vec,  .extent = D });
+const c3_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &c3_vec,  .extent = D });
+const c5_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &c5_vec,  .extent = D });
+const c7_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &c7_vec,  .extent = D });
+const c9_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &c9_vec,  .extent = D });
+const c11_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &c11_vec, .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Step 0: cast f16 input to f32 internal scratch.
+  for (@range(i16, D)) |i| {
+    x_f32[i] = @as(f32, x[i]);
+  }
+
+  // Steps 1-onwards: same Horner recurrence as erf.csl v1.32.
+  // xsq = x_f32 * x_f32
+  @fmuls(xsq_dsd, x_f32_dsd, x_f32_dsd);
+
+  const c11_scalar: f32 = @bitcast(f32, c11_bits);
+
+  // Init: acc = c9_vec + xsq * c11
+  @fmacs(acc_dsd, c9_dsd, xsq_dsd, c11_scalar);
+
+  @fmuls(acc_dsd, xsq_dsd, acc_dsd);
+  @fadds(acc_dsd, c7_dsd, acc_dsd);
+
+  @fmuls(acc_dsd, xsq_dsd, acc_dsd);
+  @fadds(acc_dsd, c5_dsd, acc_dsd);
+
+  @fmuls(acc_dsd, xsq_dsd, acc_dsd);
+  @fadds(acc_dsd, c3_dsd, acc_dsd);
+
+  @fmuls(acc_dsd, xsq_dsd, acc_dsd);
+  @fadds(acc_dsd, c1_dsd, acc_dsd);
+
+  // Final f32 result: acc = x_f32 * acc, then cast f32→f16 into y.
+  @fmuls(acc_dsd, x_f32_dsd, acc_dsd);
+  for (@range(i16, D)) |i| {
+    y[i] = @as(f16, acc[i]);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

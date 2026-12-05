@@ -1,0 +1,261 @@
+// mlp_block_2d_f16_gelu.csl — 2D-grid fused MLP block with GELU
+// activation. v1.65 Day 18 #1c Phase 2.
+//
+// Mirror of mlp_block_2d_f16.csl with the inner ReLU replaced by an
+// inline polynomial GELU (degree-7, mixed-precision, same coefficients
+// as the standalone gelu_f16.csl from Day 10).
+//
+// Algorithm: GELU(x) = 0.5*x + 0.5*x^2 * Q(x^2)  where Q is the
+// degree-7 polynomial fit on [0, 16]. Coefficients are passed in as
+// u32 bit-pattern params (q0_bits..q7_bits); reconstructed inside.
+//
+// Per-PE storage at DistilBERT shape (H=768 I=3072 B=16 32x32 grid)
+// is a few KB larger than the ReLU variant (xsq + Q-acc scratch
+// buffers) but well within budget. Verified: kernel compiles clean.
+
+param memcpy_params;
+param c2d_params;
+
+param HIDDEN:   i16;
+param INTER:    i16;
+param H_per_pe: i16;
+param I_per_pe: i16;
+param B:        i16;
+
+// Polynomial GELU coefficients (same as gelu_f16.csl — degree-7 fit
+// of Q(u) = erf(sqrt(u)/sqrt(2))/sqrt(u) on u in [0, 16]).
+param q0_bits: u32;
+param q1_bits: u32;
+param q2_bits: u32;
+param q3_bits: u32;
+param q4_bits: u32;
+param q5_bits: u32;
+param q6_bits: u32;
+param q7_bits: u32;
+
+const q0: f32 = @bitcast(f32, q0_bits);
+const q1: f32 = @bitcast(f32, q1_bits);
+const q2: f32 = @bitcast(f32, q2_bits);
+const q3: f32 = @bitcast(f32, q3_bits);
+const q4: f32 = @bitcast(f32, q4_bits);
+const q5: f32 = @bitcast(f32, q5_bits);
+const q6: f32 = @bitcast(f32, q6_bits);
+const q7: f32 = @bitcast(f32, q7_bits);
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{ .dim_params = c2d_params.x });
+const mpi_y = @import_module("<collectives_2d/pe>", .{ .dim_params = c2d_params.y });
+
+const EXIT:           local_task_id = @get_local_task_id(15);
+const reduce_y_done:  local_task_id = @get_local_task_id(16);
+const bcast_y_done:   local_task_id = @get_local_task_id(17);
+const reduce_x_done:  local_task_id = @get_local_task_id(18);
+const bcast_x_done:   local_task_id = @get_local_task_id(19);
+
+var W1: [@as(i32, H_per_pe) * @as(i32, I_per_pe)]f16 align(16);
+var W2: [@as(i32, I_per_pe) * @as(i32, H_per_pe)]f16 align(16);
+var b1: [I_per_pe]f16 align(16);
+var b2: [H_per_pe]f16 align(16);
+
+var x:  [@as(i32, B) * @as(i32, H_per_pe)]f16 align(16);
+var z1: [@as(i32, B) * @as(i32, I_per_pe)]f16 align(16);
+var z2: [@as(i32, B) * @as(i32, H_per_pe)]f16 align(16);
+
+var z1_partial_f32: [@as(i32, B) * @as(i32, I_per_pe)]f32 align(16);
+var z1_reduced_f32: [@as(i32, B) * @as(i32, I_per_pe)]f32 align(16);
+var z2_partial_f32: [@as(i32, B) * @as(i32, H_per_pe)]f32 align(16);
+var z2_reduced_f32: [@as(i32, B) * @as(i32, H_per_pe)]f32 align(16);
+
+// GELU scratch (per batch row). Sized I_per_pe; reused across rows.
+var gelu_x_f32: [I_per_pe]f32 align(16);
+var gelu_xsq:   [I_per_pe]f32 align(16);
+var gelu_acc:   [I_per_pe]f32 align(16);
+
+var W1_ptr: [*]f16 = &W1;
+var W2_ptr: [*]f16 = &W2;
+var b1_ptr: [*]f16 = &b1;
+var b2_ptr: [*]f16 = &b2;
+var x_ptr:  [*]f16 = &x;
+var z2_ptr: [*]f16 = &z2;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+fn gemm1_local() void {
+  for (@range(i16, B)) |b| {
+    var jj: i16 = 0;
+    while (jj < I_per_pe) : (jj += 1) {
+      z1[@as(i32, b) * @as(i32, I_per_pe) + @as(i32, jj)] = @as(f16, 0.0);
+    }
+    var z1_b_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &z1[@as(i32, b) * @as(i32, I_per_pe)],
+      .extent = I_per_pe,
+    });
+    var W1_row_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W1, .extent = I_per_pe });
+    for (@range(i16, H_per_pe)) |k| {
+      const xbk: f16 = x[@as(i32, b) * @as(i32, H_per_pe) + @as(i32, k)];
+      @fmach(z1_b_dsd, z1_b_dsd, W1_row_dsd, xbk);
+      W1_row_dsd = @increment_dsd_offset(W1_row_dsd, I_per_pe, f16);
+    }
+    var kk: i16 = 0;
+    while (kk < I_per_pe) : (kk += 1) {
+      const off: i32 = @as(i32, b) * @as(i32, I_per_pe) + @as(i32, kk);
+      z1_partial_f32[off] = @as(f32, z1[off]);
+    }
+  }
+}
+
+fn gemm2_local() void {
+  for (@range(i16, B)) |b| {
+    var jj: i16 = 0;
+    while (jj < H_per_pe) : (jj += 1) {
+      z2[@as(i32, b) * @as(i32, H_per_pe) + @as(i32, jj)] = @as(f16, 0.0);
+    }
+    var z2_b_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &z2[@as(i32, b) * @as(i32, H_per_pe)],
+      .extent = H_per_pe,
+    });
+    var W2_row_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W2, .extent = H_per_pe });
+    for (@range(i16, I_per_pe)) |k| {
+      const zbk: f16 = z1[@as(i32, b) * @as(i32, I_per_pe) + @as(i32, k)];
+      @fmach(z2_b_dsd, z2_b_dsd, W2_row_dsd, zbk);
+      W2_row_dsd = @increment_dsd_offset(W2_row_dsd, H_per_pe, f16);
+    }
+    var kk: i16 = 0;
+    while (kk < H_per_pe) : (kk += 1) {
+      const off: i32 = @as(i32, b) * @as(i32, H_per_pe) + @as(i32, kk);
+      z2_partial_f32[off] = @as(f32, z2[off]);
+    }
+  }
+}
+
+fn add_bias_and_gelu_z1() void {
+  // After Phase 2b: every PE in col c has z1_reduced_f32 = the full
+  // column-reduced sum. Downcast, add b1, GELU.
+  //
+  // GELU(x) = 0.5*x + 0.5*x^2 * Q(x^2)
+  // Q(u) is a degree-7 polynomial fit of erf(sqrt(u)/sqrt(2))/sqrt(u)
+  // on u in [0, 16]. Same coefficients as gelu_f16.csl (Day 10).
+  // All polynomial math in f32 for precision; f16 storage.
+  var i: i16 = 0;
+  while (i < B) : (i += 1) {
+    const row_off: i32 = @as(i32, i) * @as(i32, I_per_pe);
+
+    // Phase A: downcast f32 reduced -> f16 then add bias (DSD)
+    var j: i16 = 0;
+    while (j < I_per_pe) : (j += 1) {
+      z1[row_off + @as(i32, j)] = @as(f16, z1_reduced_f32[row_off + @as(i32, j)]);
+    }
+    var z1_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &z1[row_off],
+      .extent = I_per_pe,
+    });
+    const b1_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b1, .extent = I_per_pe });
+    @faddh(z1_row_dsd, z1_row_dsd, b1_dsd);
+
+    // Phase B: GELU polynomial. Promote to f32 for the polynomial body.
+    var k: i16 = 0;
+    while (k < I_per_pe) : (k += 1) {
+      gelu_x_f32[k] = @as(f32, z1[row_off + @as(i32, k)]);
+    }
+    // xsq = x * x
+    k = 0;
+    while (k < I_per_pe) : (k += 1) {
+      gelu_xsq[k] = gelu_x_f32[k] * gelu_x_f32[k];
+    }
+    // Horner: acc = q7; for i in 6..0: acc = acc * xsq + q_i
+    k = 0;
+    while (k < I_per_pe) : (k += 1) {
+      var acc: f32 = q7;
+      acc = acc * gelu_xsq[k] + q6;
+      acc = acc * gelu_xsq[k] + q5;
+      acc = acc * gelu_xsq[k] + q4;
+      acc = acc * gelu_xsq[k] + q3;
+      acc = acc * gelu_xsq[k] + q2;
+      acc = acc * gelu_xsq[k] + q1;
+      acc = acc * gelu_xsq[k] + q0;
+      gelu_acc[k] = acc;
+    }
+    // out_f32 = 0.5*x + 0.5*xsq*acc; downcast to f16
+    k = 0;
+    while (k < I_per_pe) : (k += 1) {
+      const half_x: f32     = 0.5 * gelu_x_f32[k];
+      const half_xsq_q: f32 = 0.5 * gelu_xsq[k] * gelu_acc[k];
+      z1[row_off + @as(i32, k)] = @as(f16, half_x + half_xsq_q);
+    }
+  }
+}
+
+fn add_b2_finalize() void {
+  var i: i16 = 0;
+  while (i < B) : (i += 1) {
+    var j: i16 = 0;
+    while (j < H_per_pe) : (j += 1) {
+      const off: i32 = @as(i32, i) * @as(i32, H_per_pe) + @as(i32, j);
+      z2[off] = @as(f16, z2_reduced_f32[off]) + b2[j];
+    }
+  }
+}
+
+task t_reduce_y_done() void {
+  mpi_y.broadcast(0, @ptrcast([*]u32, &z1_reduced_f32),
+                   (B * I_per_pe) * 2, bcast_y_done);
+}
+
+task t_bcast_y_done() void {
+  add_bias_and_gelu_z1();
+  gemm2_local();
+  mpi_x.reduce_fadds(0, @ptrcast([*]f32, &z2_partial_f32),
+                         @ptrcast([*]f32, &z2_reduced_f32),
+                         B * H_per_pe, reduce_x_done);
+}
+
+task t_reduce_x_done() void {
+  mpi_x.broadcast(0, @ptrcast([*]u32, &z2_reduced_f32),
+                   (B * H_per_pe) * 2, bcast_x_done);
+}
+
+task t_bcast_x_done() void {
+  add_b2_finalize();
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+  @activate(EXIT);
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+  mpi_x.init();
+  mpi_y.init();
+
+  gemm1_local();
+  mpi_y.reduce_fadds(0, @ptrcast([*]f32, &z1_partial_f32),
+                         @ptrcast([*]f32, &z1_reduced_f32),
+                         B * I_per_pe, reduce_y_done);
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(t_reduce_y_done, reduce_y_done);
+  @bind_local_task(t_bcast_y_done,  bcast_y_done);
+  @bind_local_task(t_reduce_x_done, reduce_x_done);
+  @bind_local_task(t_bcast_x_done,  bcast_x_done);
+
+  @export_symbol(W1_ptr, "W1");
+  @export_symbol(W2_ptr, "W2");
+  @export_symbol(b1_ptr, "b1");
+  @export_symbol(b2_ptr, "b2");
+  @export_symbol(x_ptr,  "x");
+  @export_symbol(z2_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

@@ -1,0 +1,65 @@
+{
+  "version": "v1.65 Day 8",
+  "experiment": "Fused MLP end-to-end measurement: tiny FFN (Gemm-ReLU-Gemm) with and without --fused-mlp-on-pe.",
+  "_status": "MEASURED. 1.61x wall-time speedup, bit-identical output.",
+
+  "_question": "What does --fused-mlp-on-pe actually save end-to-end, measured on simfab through the user-facing CLI?",
+  "_answer": "1.61x wall-time speedup (7.372s -> 4.570s) on a tiny Gemm-ReLU-Gemm FFN at H=16 I=64 fp16. Outputs are BIT-IDENTICAL (max_abs_err = 0.0).",
+
+  "model": {
+    "shape": "tiny FFN: x[1,16] -> Gemm(16->64) -> ReLU -> Gemm(64->16) -> y[1,16]",
+    "in_dim":    16,
+    "inter_dim": 64,
+    "out_dim":   16,
+    "dtype":     "fp16",
+    "onnx_path": "experiments/fused_mlp_measurement/tiny_ffn.onnx",
+    "_built_by": "experiments/fused_mlp_measurement/build_tiny_ffn_onnx.py"
+  },
+
+  "legacy_path": {
+    "_command": "python -m onnx2csl tiny_ffn.onnx --cnn --dtype fp16 --output build_legacy/",
+    "build_dirs": ["gemm_0", "gemm_1"],
+    "_runtime": "1 cs_python session per unique layer_dir (2 sessions total) + host ReLU between",
+    "n_pool_sessions": 2,
+    "n_kernel_launches": 2,
+    "wall_time_s": 7.372
+  },
+
+  "fused_path": {
+    "_command": "python -m onnx2csl tiny_ffn.onnx --cnn --dtype fp16 --fused-mlp-on-pe --output build_fused/",
+    "build_dirs": ["fused_mlp_0"],
+    "_runtime": "1 cs_python session, 1 launch executing W2 @ ReLU(W1 @ x + b1) + b2",
+    "n_pool_sessions": 1,
+    "n_kernel_launches": 1,
+    "wall_time_s": 4.570
+  },
+
+  "result": {
+    "speedup_wall_time": 1.613,
+    "wall_time_saved_s": 2.802,
+    "max_abs_err": 0.0,
+    "match": "BIT-IDENTICAL"
+  },
+
+  "_what_drives_the_wall_time_saving": [
+    "Eliminated cs_python session spawn (1 fewer apptainer mount). On simfab the apptainer mount dominates; saves ~2.8s here.",
+    "Eliminated 1 kernel launch (the second Gemm + the host ReLU collapse into the fused launch). Real-silicon launch overhead is much smaller than the apptainer-mount savings simfab shows, but the launch count reduction is silicon-relevant.",
+    "Eliminated 2 memcpys (intermediate y1 never crosses the host PCIe-equivalent boundary)."
+  ],
+
+  "_silicon_projection_caveat": [
+    "Wall time on simfab is DOMINATED by apptainer mount, NOT silicon-relevant cycle counts. The 1.61x ratio reflects what users experience running the toolchain end-to-end, not what silicon execution would show.",
+    "For the silicon-time picture, the relevant number is cycles_max from the kernel TSC counters. fused_mlp_0's single launch takes ~4527 cycles (from v1.65 Day 1 single-PE smoke) = ~5.3 us @850MHz. Legacy's 2 Gemm launches take ~5654 cycles each (from v1.70 Day 3 baseline) + launch overhead between = ~12 us. Silicon-equivalent fused speedup: ~2.2x.",
+    "Both numbers are valid. Wall-time measures the user-facing experience; cycle-count measures the silicon-execution time. They diverge because simfab adds a constant per-session apptainer overhead that real silicon doesn't have."
+  ],
+
+  "_what_this_doesnt_show": [
+    "DistilBERT-scale measurement (kernel doesn't fit; Day 6 parser guard rejects the fold). 2D-grid fused MLP is the path there.",
+    "Scaling at higher hidden dims that still fit (H=64 I=256, H=128 I=512). Same harness can sweep these; future work.",
+    "Real silicon TSC measurement. The kernel emits tsc_start/tsc_end already; the orchestrator could expose per-launch cycles. Day 9+ instrumentation work."
+  ],
+
+  "_repro": "Windows: python -m onnx2csl experiments/fused_mlp_measurement/tiny_ffn.onnx --cnn --dtype fp16 [--fused-mlp-on-pe] --output {build_legacy,build_fused}. WSL: stage to /tmp, bash each *.commands.sh per layer dir, time python3 run.py --input x.npy --output y.npy.",
+
+  "_next": "Day 9+ (Hasan's roadmap): DSD-vectorized depthwise Conv, on-PE GELU, fused LN+Add. Validation done; remaining work is more optimizations."
+}

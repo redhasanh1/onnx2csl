@@ -1,0 +1,84 @@
+// matmul.csl — on-PE dynamic MatMul (v1.39).
+//
+// Both operands are activations (memcpy'd per call, not staged at
+// session load). Drop-in for transformer attention:
+//   Q @ K^T : A=[N_q, d_k]  B=[d_k, N_k]  C=[N_q, N_k]
+//   QK @ V  : A=[N_q, N_k]  B=[N_k, d_v]  C=[N_q, d_v]
+//
+// One PE per A row. Each PE owns the full B matrix locally and
+// computes one row of C via K iterations of fmacs:
+//
+//     for k in 0..K:
+//         C[m] += B[k, m] * A_row[k]    @fmacs(C, C, B_row_k, A[k])
+//
+// After K iterations: C[m] = sum_k A_row[k] * B[k, m] = (A @ B)[m]
+//
+// Storage per PE (48 KB total):
+//     A_row: K * 4
+//     B:     K * M * 4
+//     C:     M * 4
+//   At K=64 M=128: 256 + 32K + 512 = 32.75 KB.  Fits.
+//   At K=128 M=128: 33 KB.   At K=64 M=64: 16.5 KB.
+
+param memcpy_params;
+
+param K: i16;       // inner dim
+param M: i16;       // output cols
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var A_row: [K]f32;          // per-PE: one row of A
+var B:     [K * M]f32;      // full B, per-PE (rowbcast'd)
+var C:     [M]f32;          // per-PE: one row of C
+
+var A_ptr: [*]f32 = &A_row;
+var B_ptr: [*]f32 = &B;
+var C_ptr: [*]f32 = &C;
+
+const C_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &C, .extent = M });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Initialize C to 0
+  for (@range(i16, M)) |i| {
+    C[i] = 0.0;
+  }
+
+  // Horner-like accumulation: C += B[k, :] * A_row[k] for k in 0..K
+  // v1.47: amortized DSD construction. Same pattern that gave a
+  // measured -474 cyc / -1.7% on fused_attention.csl (commit
+  // forthcoming). Declare the b-row DSD ONCE outside the loop and
+  // step it via @increment_dsd_offset (gemm.csl:84 / gemm_fp16.csl:52
+  // pattern) instead of constructing a fresh @get_dsd each iter.
+  var b_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &B[0],
+      .extent = M,
+  });
+  for (@range(i16, K)) |k| {
+    const a_k: f32 = A_row[k];
+    @fmacs(C_dsd, C_dsd, b_row_dsd, a_k);
+    b_row_dsd = @increment_dsd_offset(b_row_dsd, M, f32);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(A_ptr, "A");
+  @export_symbol(B_ptr, "B");
+  @export_symbol(C_ptr, "C");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

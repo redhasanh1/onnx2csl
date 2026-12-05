@@ -1,0 +1,20 @@
+{
+  "model": "3gemm_mlp_K16",
+  "host_only": false,
+  "prewarm": false,
+  "n_inferences_attempted": 3,
+  "n_inferences_succeeded": 1,
+  "elapsed_us_per_inference": [6770000.0],
+  "cold_us": 6770000.0,
+  "warm_us": [],
+  "_failure": {
+    "inference": 2,
+    "error": "RuntimeError: kernel_session(gemm_0): child died during run",
+    "underlying_stderr": "terminate called after throwing an instance of 'std::runtime_error'\n  what():  the received length (0 bytes) is not expected (64 bytes), could be a kernel stall"
+  },
+  "_aux_timings": {
+    "ready_handshake_seconds": 0.27,
+    "wall_at_failure_seconds": 25
+  },
+  "_notes": "v1.38 prewarm OFF: kernel sessions lazy-spawned as the orchestrator hits each Gemm step. Inference 1 cold = 3 serial apptainer mounts + compute = 6.77s (vs 2.20s with prewarm). Inference 2 then died: same multi-Simfabric kernel stall failure mode v1.37 hit when mixing Gemm + Erf + Softmax sessions. So multi-Simfabric fragility is NOT specific to mixing kernel KINDS — 3 concurrent same-kind Gemm sessions also fail in the lazy-spawn ordering. Prewarm sidesteps this because all 3 mount before any inference runs, putting the simfabs in a stable parallel state. Real silicon: no Simfabric concept, problem doesn't exist."
+}

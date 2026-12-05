@@ -1,0 +1,31 @@
+{
+  "build": "build_squeezenet",
+  "onnx": "public_models/squeezenet1.1-7.onnx",
+  "batches": [
+    1
+  ],
+  "n_runs": 3,
+  "results": [
+    {
+      "batch": 1,
+      "transpiler_median_s": 0.11938699998427182,
+      "transpiler_per_inference_s": 0.11938699998427182,
+      "transpiler_inferences_per_s": 8.376121354349646,
+      "transpiler_wall_s_each_run": [
+        0.11938699998427182,
+        0.11693429993465543,
+        0.11968670005444437
+      ],
+      "ort_median_s": 0.0016697999089956284,
+      "ort_per_inference_s": 0.0016697999089956284,
+      "ort_inferences_per_s": 598.8741492994164,
+      "transpiler_over_ort_ratio": 71.49778805299024,
+      "ort_wall_s_each_run": [
+        0.0018693000311031938,
+        0.00166529999114573,
+        0.0016697999089956284
+      ]
+    }
+  ],
+  "_note": "Both columns are CPU host work. Transpiler is the onnx2csl host-only numpy path; ORT is CPU provider with all graph optimizations. Neither involves Cerebras silicon or simulator. This baseline anchors lever 5 ('eliminating CPU dispatch') in docs/inference-architecture-cerebras-vs-cuda.md \u2014 it shows how much CPU dispatch overhead exists today on the transpiler stack, which is what gets eliminated when the same graph runs on-PE."
+}

@@ -1,0 +1,301 @@
+{
+  "_comment": "v1.16 Phase 1.5 baseline — per-PE cycle counts captured via the new <time> module instrumentation. The 'after' column for on-PE depthwise (Phase 2) and any other future kernel optimization should quote deltas against these numbers using the same measurement methodology.",
+  "_methodology": "CSL <time> module: timestamp.enable_tsc() + get_timestamp(&start) at function entry, get_timestamp(&end) + disable_tsc() at function exit. Per-PE u48 cycle counter exported as 3 u16 words via memcpy_d2h. Reported value is per-PE elapsed cycles (max across PEs in the layer).",
+  "_clock_hz": 850000000,
+  "_sdk_version": "2.10.0",
+  "layers": [
+    {
+      "model": "tiny_mlp",
+      "layer": "gemm_0",
+      "M": 32, "K": 64, "width": 1, "rows_per_pe": 32,
+      "dtype": "fp32",
+      "per_pe_cycles_max": 4119,
+      "per_pe_cycles_min": 4119,
+      "wall_clock_us_at_850mhz": 4.846
+    },
+    {
+      "model": "tiny_mlp",
+      "layer": "gemm_0",
+      "M": 32, "K": 64, "width": 1, "rows_per_pe": 32,
+      "dtype": "fp16",
+      "per_pe_cycles_max": 2758,
+      "per_pe_cycles_min": 2758,
+      "wall_clock_us_at_850mhz": 3.245,
+      "speedup_vs_fp32": 1.493
+    },
+    {
+      "model": "bigger_mlp",
+      "layer": "gemm_0",
+      "M": 128, "K": 256, "width": 4, "rows_per_pe": 32,
+      "dtype": "fp32",
+      "per_pe_cycles_max": 14295,
+      "per_pe_cycles_min": 14295,
+      "wall_clock_us_at_850mhz": 16.818
+    },
+    {
+      "model": "bigger_mlp",
+      "layer": "gemm_0",
+      "M": 128, "K": 256, "width": 4, "rows_per_pe": 32,
+      "dtype": "fp16",
+      "per_pe_cycles_max": 9863,
+      "per_pe_cycles_min": 9862,
+      "wall_clock_us_at_850mhz": 11.604,
+      "speedup_vs_fp32": 1.450
+    },
+    {
+      "model": "single_depthwise (v1.16 Phase 2 on-PE)",
+      "layer": "dwconv_0",
+      "C": 8, "kh": 3, "kw": 3, "K": 9,
+      "spatial_positions": 256,
+      "dtype": "fp32",
+      "per_position_cycles": 56,
+      "total_cycles_for_layer": 14336,
+      "wall_clock_us_at_850mhz_per_position": 0.066,
+      "wall_clock_us_at_850mhz_for_layer": 16.866,
+      "bit_exact_vs_ort_max_err": 2.38e-7,
+      "bit_exact_vs_host_only_max_err": 2.38e-7,
+      "_note": "First on-PE kernel for an op that was previously host-only. 9 FMAs/PE in 56 cycles = ~6.2 cycles/FMA (overhead-dominated at small K). Same exact output as host-numpy depthwise."
+    },
+    {
+      "model": "single_depthwise (v1.20 DSD-vectorized)",
+      "layer": "dwconv_0",
+      "C": 8, "kh": 3, "kw": 3, "K": 9,
+      "spatial_positions": 256,
+      "dtype": "fp32",
+      "per_position_cycles": 47,
+      "total_cycles_for_layer": 12032,
+      "wall_clock_us_at_850mhz_per_position": 0.055,
+      "wall_clock_us_at_850mhz_for_layer": 14.155,
+      "bit_exact_vs_ort_max_err": 2.38e-7,
+      "speedup_vs_v1_16": 1.19,
+      "_note": "Replaced scalar accumulator loop with @fmuls(scratch, W, x) + @fadds(&acc, b[0], scratch_dsd). Modest 1.19x at K=9 because per-launch overhead dominates; predicted 1.5-2x at larger K (5x5 / 7x7 kernels). Bit-exact preserved."
+    },
+    {
+      "model": "layernorm_smoke (v1.17 Phase 3a on-PE)",
+      "layer": "layernorm",
+      "N": 4, "D": 8,
+      "dtype": "fp32",
+      "per_pe_cycles": 273,
+      "wall_clock_us_at_850mhz": 0.32,
+      "bit_exact_vs_numpy_max_err": 1.19e-7,
+      "_note": "Single PE per token. 1xN PE strip; each PE handles its own [D] activation independently. No cross-PE communication."
+    },
+    {
+      "model": "layernorm_smoke (v1.17 Phase 3a on-PE, BERT-scale)",
+      "layer": "layernorm",
+      "N": 16, "D": 768,
+      "dtype": "fp32",
+      "per_pe_cycles": 42403,
+      "wall_clock_us_at_850mhz": 49.89,
+      "bit_exact_vs_numpy_max_err": 2.86e-6,
+      "_note": "DistilBERT/ViT-Base scale (d_model=768, seq=16). 24 LayerNorms in DistilBERT inference (12 layers x 2) — each replaces a host-numpy call. The 42K cycles is dominated by the two scalar loops (D=768 sequential adds/muls); future optimization could vectorize via DSDs and likely cut by 2-3x."
+    },
+    {
+      "model": "layernorm_smoke (v1.19 DSD-vectorized, BERT-scale)",
+      "layer": "layernorm",
+      "N": 16, "D": 768,
+      "dtype": "fp32",
+      "per_pe_cycles": 9366,
+      "wall_clock_us_at_850mhz": 11.02,
+      "bit_exact_vs_numpy_max_err": 2.38e-6,
+      "speedup_vs_v1_17": 4.53,
+      "_note": "Replaced the two D-extent scalar loops with @fmuls/@fmacs DSD ops. Algebraic ID y = x*(gamma*denom) + (beta - mean*denom*gamma) avoids materializing the centered (x - mean) vector. Variance via E[x^2] - mean^2. 8 DSD ops total: 2 reductions + 1 elementwise mul (x*x) + 1 vec*scalar (gamma*denom) + 1 fmacs (scaled_beta) + 1 elementwise mul (x*scaled_gamma) + 1 elementwise add (final). Bit-exactness preserved (within fp32 epsilon)."
+    },
+    {
+      "model": "layernorm_smoke (v1.19 toy scale)",
+      "layer": "layernorm",
+      "N": 4, "D": 8,
+      "dtype": "fp32",
+      "per_pe_cycles": 246,
+      "wall_clock_us_at_850mhz": 0.29,
+      "bit_exact_vs_numpy_max_err": 3.58e-7,
+      "speedup_vs_v1_17": 1.10,
+      "_note": "Smaller win at toy scale because per-launch fixed overhead dominates relative to the D=8 work. The big win lands at production D=768 (4.5x faster)."
+    },
+    {
+      "model": "DistilBERT (v1.20 Day 3 — 14 LayerNorms on-PE)",
+      "layers": "14 LayerNorms folded from decomposed ONNX subgraphs",
+      "N": 16, "D": 768,
+      "dtype": "fp32",
+      "per_pe_cycles_per_layernorm": 9366,
+      "total_layernorm_cycles_per_inference": 131124,
+      "total_layernorm_us_at_850mhz": 154.3,
+      "bit_equivalent_vs_ort": "argmax-per-position identical at every one of 16 positions; max abs err 5.05e-05 (the v1.20 LN uses var = E[x^2] - mean^2 which trades slightly different rounding for ~4.5x cycle reduction)",
+      "_note": "First end-to-end transformer model with on-PE LayerNorm. Pattern detector folds the 9-node decomposed-LN subgraph (Sub/Pow/ReduceMean/Sqrt/Div/Mul/Add) back into a single LayerNormLayer at parse time, so DistilBERT's 14 LayerNorms become 14 on-PE kernel launches. Compile cost: 14 cslc invocations at the n16 bucket (~140s in WSL apptainer). Bit-equivalence confirmed at the token level."
+    },
+    {
+      "model": "GPT-2 small (v1.20 Day 4 — 25 LayerNorms on-PE)",
+      "layers": "25 LayerNorms folded from decomposed ONNX subgraphs (12 layers × 2 + 1 final)",
+      "N": 16, "D": 768,
+      "dtype": "fp32",
+      "per_pe_cycles_per_layernorm": 9366,
+      "total_layernorm_cycles_per_inference": 234150,
+      "total_layernorm_us_at_850mhz": 275.5,
+      "bit_equivalent_vs_ort": "argmax-per-position identical; max abs err 1.53e-04 (matches v1.10 baseline of 1.83e-04 — slightly better)",
+      "_note": "Same machinery as DistilBERT: --layernorm-on-pe --layernorm-seq-len 16. Pattern detector finds 25 LNs in gpt2_simp.onnx. Compile cost: 25 cslc invocations × ~12s = ~5 min in WSL apptainer (parallel batches of 4)."
+    },
+    {
+      "model": "erf.csl on-PE kernel (v1.31 — polynomial Gelu-via-Erf, no @exp needed)",
+      "kernel": "onnx2csl/kernels/erf.csl",
+      "polynomial_degree": 11,
+      "fit_range": [-3.5, 3.5],
+      "rows": [
+        {"version": "v1.31 (scalar Horner adds)",  "N": 16, "D": 768, "cycles_max": 76845, "wall_us_at_850mhz": 90.41, "max_abs_err_vs_scipy": 4.228e-03},
+        {"version": "v1.32 (DSD vec+vec via const-broadcast vectors)", "N": 16, "D": 768, "cycles_max": 13889, "wall_us_at_850mhz": 16.34, "max_abs_err_vs_scipy": 4.228e-03, "speedup_vs_v1_31": 5.53}
+      ],
+      "_v32_change": "Replaced 5 scalar-add loops with @fadds(dst, src1, src2) against pre-allocated [D]f32 broadcast vectors initialized at module load via @constants([D]f32, c_k_value). First Horner step is collapsed via @fmacs(acc, c9_vec, xsq, c11) which expresses 'acc = c9_vec + xsq * c11' in one fused op. Same accuracy bit-for-bit (4.228e-03 max abs err preserved).",
+      "_compared_to": "Profiler-measured ORT-fallback wall (benchmarks/profile_vit_lnpe.json): ViT 206 ms / 12 calls = ~17 ms/call. v1.32 projected silicon at 16.34 us/call -> ~1,040x faster than ORT host. v1.31 was ~190x; v1.32 is ~1,040x. Silicon-pitch landing zone for transcendentals.",
+      "_accuracy_caveat": "Polynomial approx is argmax-stable for typical transformer GELU activations (post-LayerNorm fp32 in [-3, 3]). Beyond +/-3.5 the polynomial diverges; future work either clamps inputs or uses a wider-range fit. Not bit-exact vs scipy.special.erf; max abs err 4.2e-3.",
+      "_use_case": "Gelu = 0.5 * x * (1 + erf(x/sqrt(2))); the v1.31 Erf-on-PE kernel replaces what was 20.3% of ViT host wall (per benchmarks/profile_vit_lnpe.json) and 2.0% of DistilBERT.",
+      "raw_data": "benchmarks/erf_kernel_d768_n16.json",
+      "fit_data": "benchmarks/erf_poly_coeffs.json"
+    },
+    {
+      "model": "softmax.csl on-PE kernel (v1.34 — polynomial-exp + max-subtract + DSD reductions)",
+      "kernel": "onnx2csl/kernels/softmax.csl",
+      "approx": "y = poly_exp(clamp(x - max(x), -K, 0)) / sum(...)",
+      "polynomial_degree": 9,
+      "fit_range": [-8.0, 0.0],
+      "K_clamp": 8.0,
+      "_K_choice": "K=8.0: exp(-K) = 3.4e-4 acts as floor for masked / -inf positions. Below 1/D for typical attention sizes (D <= 2048).",
+      "rows": [
+        {"version": "v1.34", "N": 4, "D": 64,  "cycles_max": 3700,  "wall_us_at_850mhz": 4.35,  "max_abs_err_vs_scipy": 7.173e-05, "row_sum": 1.000000, "argmax_match": "4/4"},
+        {"version": "v1.34", "N": 8, "D": 128, "cycles_max": 8500,  "wall_us_at_850mhz": 10.00, "max_abs_err_vs_scipy": 3.690e-05, "row_sum": 1.000000, "argmax_match": "8/8"},
+        {"version": "v1.34", "N": 8, "D": 256, "cycles_max": 16820, "wall_us_at_850mhz": 19.79, "max_abs_err_vs_scipy": 1.742e-05, "row_sum": 1.000000, "argmax_match": "8/8"}
+      ],
+      "_per_element_rate_cyc_per_elem": "~65 cyc/elem at D >= 128 (constant); D=64 has 58 due to fixed-cost amortization",
+      "_storage_budget": "14 vectors at pinned D: 3 working (x, acc, y) + 10 polynomial broadcast vectors (a0..a9 from @constants([D]f32, ...)) + 1 clamp floor (minK_vec). At D=768: 14 * 768 * 4 = 43 KB / 48 KB.  D <= 768 fits.",
+      "_compared_to_ort_host": {
+        "DistilBERT_attention_D128": "host = 67 us/call (benchmarks/profile_distilbert_lnpe.json, 6 calls / 403 us). On-PE silicon at D=128 = 10 us/call -> 6.7x faster per call.",
+        "ViT_attention_D197": "host = 1989 us/call (benchmarks/profile_vit_lnpe.json, 12 calls / 23,863 us total). On-PE silicon at D=256 = 19.79 us/call -> ~100x faster per call.",
+        "SmolLM_attention": "host = 51 us/call (benchmarks/profile_smollm.json, 30 calls / 1,523 us). Per-call gap depends on kv-cache shape; per-row gap is similar 6-10x."
+      },
+      "_caveat": "Masked / -inf positions get clamped to exp(-K)=3.4e-4 (not exact 0). For models with explicit -inf masking the polynomial floor is non-zero but tiny; row sum still normalizes to 1.0 in the measured runs. If a downstream task needs bit-exact zero on masked positions, post-process or pick larger K (storage budget is the only limit).",
+      "_v34_design_decisions": "Two scalar loops (subtract m, divide by s) instead of broadcast vectors filled at runtime — saves storage of 2 D-vecs at the cost of ~3 cyc/elem per loop. Net: D <= 768 fits cleanly. The math: 1 init mul + 9 (mul + add) Horner pairs - 1 final mul = 18 DSD ops for the polynomial. Plus 1 DSD vec-max for clamp, 2 DSD reductions (max, sum). Plus the two scalar loops. Total ~20 DSD ops + 2D scalar.",
+      "raw_data_d64":  "benchmarks/softmax_v34_n4_d64.json",
+      "raw_data_d128": "benchmarks/softmax_v34_n8_d128.json",
+      "raw_data_d256": "benchmarks/softmax_v34_n8_d256.json",
+      "fit_data": "benchmarks/exp_poly_coeffs.json"
+    },
+    {
+      "model": "matmul.csl on-PE kernel (v1.39 — dynamic 2-activation MatMul for attention Q@K^T and QK@V)",
+      "kernel": "onnx2csl/kernels/matmul.csl",
+      "algorithm": "Per-PE: A_row[K] @ B[K, M] = C_row[M] via K iterations of @fmacs(C, C, B[k,:], A_row[k]). Both A and B memcpy'd per-call (no static-weight staging, unlike gemm.csl which stages W once).",
+      "rows": [
+        {"version": "v1.39 (Q@K^T shape)", "N": 8, "K": 64,  "M": 128, "cycles_max": 20589, "wall_us_at_850mhz": 24.22, "max_abs_err_vs_numpy": 6.706e-08, "_use": "BERT-base attention head Q[N,d_k]@K^T[d_k,N]"},
+        {"version": "v1.39 (QK@V shape)",  "N": 8, "K": 128, "M": 64,  "cycles_max": 12718, "wall_us_at_850mhz": 14.96, "max_abs_err_vs_numpy": 1.155e-07, "_use": "BERT-base attention head QK[N,N]@V[N,d_v]"}
+      ],
+      "_storage": "Per-PE: A_row[K] + B[K*M] + C[M] = (K + K*M + M) × 4 bytes. At K=64 M=128: 32.75 KB. At K=128 M=64: 33.0 KB. Both fit comfortably in 48 KB.",
+      "_per_mac_cyc": "Q@K^T: 20,589 cyc / 8,192 MACs = 2.51 cyc/MAC. QK@V: 12,718 / 8,192 = 1.55 cyc/MAC. The K=64 M=128 variant is slower per-MAC because the C init loop is M=128 (vs 64); fixed overhead amortizes worse over smaller compute.",
+      "_attention_block_silicon_projection": "Per attention head: Q@K^T (24.22us) + QK@V (14.96us) = 39.18us silicon. With 12 heads computed in parallel across PEs (the 1xN strip handles all rows at once, so the head dimension is parallel via launching the kernel 12 times in a row OR by widening the strip), per-layer attention MatMul wall = 39.18us. For BERT-base 12 layers: 470us total attention MatMul on silicon vs ~120-240ms host (per profile data).",
+      "_compared_to_ort_host": "Profiler-measured ORT MatMul aggregate: DistilBERT 12 calls / ~12ms = ~1ms/call (host numpy.matmul). Silicon at ~24us/call for Q@K^T = ~40x per call. Combined with Softmax-on-PE (v1.34, ~10us/call), the full attention block goes from ~140ms host -> ~1ms silicon per layer.",
+      "_v40_followups": "Wire through emit_cnn (--matmul-on-pe), session-pool integration (currently per-call cs_python only), multi-shape buckets, fused attention block (Q@K^T + Softmax + QK@V in one kernel launch).",
+      "raw_data_qk":  "benchmarks/matmul_v39_n8_k64_m128.json",
+      "raw_data_kv":  "benchmarks/matmul_v39_n8_k128_m64.json"
+    },
+    {
+      "model": "rmsnorm.csl on-PE kernel (v1.28 — first LLaMA-family kernel)",
+      "kernel": "onnx2csl/kernels/rmsnorm.csl",
+      "rows": [
+        {"N": 16, "D": 576, "eps": 1e-06, "cycles_max": 4163, "cycles_mean": 4162.6, "wall_us_at_850mhz": 4.90, "max_abs_err_vs_numpy": 2.861e-06, "_use": "SmolLM-135M D"},
+        {"N": 16, "D": 768, "eps": 1e-06, "cycles_max": 5507, "cycles_mean": 5506.7, "wall_us_at_850mhz": 6.48, "max_abs_err_vs_numpy": 2.384e-06, "_use": "BERT-scale D, apples-to-apples vs LN baseline"}
+      ],
+      "_compared_to": "LayerNorm DSD-vectorized at D=768 N=16 = 9,366 cycles (v1.19). RMSNorm at the same shape = 5,507 cycles -> 1.70x faster, 41% cycle reduction.",
+      "_why": "RMSNorm has 4 DSD ops (x*x, sum, gamma*scalar, x*scaled_gamma) vs LayerNorm's 8 (adds mean reduction + scaled_beta + final fmacs). No mean subtraction, no beta. Storage per PE drops from 7*D*4 to 5*D*4 (12KB vs 15KB at D=768).",
+      "_where_used": "SmolLM-135M (61 RMSNorms per inference) and TinyLlama / Llama-family / Mistral / Phi any LLaMA-architecture model. Not yet wired through emit_cnn (--rmsnorm-on-pe flag is a follow-up); current SmolLM end-to-end runs RMSNorm in numpy host fallback.",
+      "raw_data_d576": "benchmarks/rmsnorm_kernel_d576_n16.json",
+      "raw_data_d768": "benchmarks/rmsnorm_kernel_d768_n16.json"
+    },
+    {
+      "model": "SmolLM-135M host-stack throughput vs ORT CPU (v1.27 / Day 5 baseline)",
+      "build": "build_smollm",
+      "onnx": "public_models/smollm_simp.onnx",
+      "rows": [
+        {"batch": 1, "transpiler_ms_per_inference": 589.8, "transpiler_inf_per_s": 1.7, "ort_ms_per_inference": 28.3, "ort_inf_per_s": 35.3, "transpiler_over_ort_ratio": 20.8}
+      ],
+      "_note": "Best transformer gap-to-ORT measured (20.8x at B=1) because SmolLM's bigger numpy compute (135M params, RMSNorm + RoPE + GQA + SwiGLU) amortizes the per-step Python overhead better than smaller models. Compare DistilBERT B=1 (80.5x) vs SmolLM B=1 (20.8x) — same hardware, same numpy backend, the gap reflects the dispatch/compute ratio. Anchors lever 5 in docs/inference-architecture-cerebras-vs-cuda.md.",
+      "raw_data": "benchmarks/throughput_baseline_smollm.json"
+    },
+    {
+      "model": "SmolLM-135M (v1.27 — first modern LLM: RMSNorm + RoPE + GQA + SwiGLU)",
+      "params": "135M",
+      "layers": 30,
+      "N": 16, "D": 576,
+      "vocab": 49152,
+      "kv_heads": 3,
+      "dtype": "fp32",
+      "rmsnorm_count": 61,
+      "gemm_matmul_count": 211,
+      "bit_equivalent_vs_ort": "argmax-per-position identical at every one of 16 positions; max abs err 1.869e-04; mean abs err 1.054e-05",
+      "_note": "First LLaMA-family model bit-exact through the transpiler. New ops added in v1.25-v1.27 to support: RmsNormLayer (7-node dataflow detector), Sigmoid/Neg/Cos/Sin (RoPE primitives + SwiGLU sigmoid), ScatterND/Greater/Trilu (attention mask construction). RoPE works without a fused detector — the constituent ops compose. GQA handled by existing Reshape+MatMul. Repro: bash public_models/fetch_smollm.sh 16 && python -m onnx2csl public_models/smollm_simp.onnx -o build_smollm --cnn && python build_smollm/run.py --input _x.npz --output _y.npy --host-only"
+    },
+    {
+      "model": "BERT-base-uncased (v1.23 — 26 LayerNorms, 74 Gemm layers, host bit-exact)",
+      "params": "110M",
+      "layers": 12,
+      "N": 16, "D": 768,
+      "dtype": "fp32",
+      "bit_equivalent_vs_ort": "argmax-per-position identical at every position; max abs err 1.574e-04; mean abs err 1.973e-05",
+      "_note": "Closest cousin to DistilBERT we already supported, exercises parser+emitter at wider scale (110M vs 66M params, 12 layers vs 6, 26 LNs vs 14) without new ops. Batch=4 also passes (v1.22 Reshape+Concat fixes generalize). Adds 'real models work' breadth to the silicon-pitch."
+    },
+    {
+      "model": "Host-stack throughput at B=1 (v1.23 CV baselines vs ORT CPU)",
+      "build": "build_resnet18 / build_mobilenetv2 / build_squeezenet",
+      "rows": [
+        {"model": "ResNet-18",     "transpiler_ms_per_inference": 185.5, "transpiler_inf_per_s": 5.4, "ort_ms_per_inference": 7.4, "ort_inf_per_s": 135.5, "transpiler_over_ort_ratio":  25.1},
+        {"model": "MobileNetV2",   "transpiler_ms_per_inference": 306.8, "transpiler_inf_per_s": 3.3, "ort_ms_per_inference": 2.8, "ort_inf_per_s": 360.1, "transpiler_over_ort_ratio": 110.5},
+        {"model": "SqueezeNet 1.1","transpiler_ms_per_inference": 119.4, "transpiler_inf_per_s": 8.4, "ort_ms_per_inference": 1.7, "ort_inf_per_s": 598.9, "transpiler_over_ort_ratio":  71.5}
+      ],
+      "_note": "CV transpiler doesn't get the dispatch-amortization win that transformers do; v1.14 CV path runs the per-image pipeline N times in a Python loop, so per-inference cost is FLAT across batch (verified at ResNet-18: 178/182/194 ms across B=1,4,16). MobileNetV2's 110.5x is worst because depthwise Conv in pure numpy can't hit BLAS — on real silicon, depthwise on-PE is already 47 cycles/position (v1.20 Day 1). Gap closes dramatically with silicon access. Files: benchmarks/throughput_baseline_{resnet18,mobilenetv2,squeezenet}.json"
+    },
+    {
+      "model": "DistilBERT host-stack throughput vs ORT CPU (v1.22 baseline)",
+      "build": "build_distilbert_dyn",
+      "onnx": "public_models/distilbert.onnx",
+      "rows": [
+        {"batch": 1,  "transpiler_ms_per_inference": 1571.5, "transpiler_inf_per_s": 0.6,  "ort_ms_per_inference": 19.5, "ort_inf_per_s": 51.2,  "transpiler_over_ort_ratio": 80.5},
+        {"batch": 4,  "transpiler_ms_per_inference":  525.5, "transpiler_inf_per_s": 1.9,  "ort_ms_per_inference":  8.4, "ort_inf_per_s": 119.5, "transpiler_over_ort_ratio": 62.8},
+        {"batch": 16, "transpiler_ms_per_inference":  122.0, "transpiler_inf_per_s": 8.2,  "ort_ms_per_inference":  7.2, "ort_inf_per_s": 138.1, "transpiler_over_ort_ratio": 16.8}
+      ],
+      "transpiler_b1_to_b16_speedup": 12.9,
+      "_note": "Both columns are CPU host work — transpiler is onnx2csl's pure-numpy host-only path, ORT is CPU provider with all graph optimizations. Neither involves Cerebras silicon or the SDK simulator. Transpiler scales linearly with batch (12.9x per-inference speedup b1->b16) because per-step Python overhead amortizes over the batch dim. Anchors lever 5 ('eliminating CPU dispatch overhead') in docs/inference-architecture-cerebras-vs-cuda.md: the 80x->17x gap-to-ORT collapse going b1->b16 demonstrates the pattern that on-PE dataflow execution eliminates entirely.",
+      "raw_data": "benchmarks/throughput_baseline_distilbert_dyn.json"
+    },
+    {
+      "model": "LayerNorm dispatch overhead (v1.21 Cut 1.5 micro-benchmark, DistilBERT shape)",
+      "shape": "N=16, D=768, eps=1e-12 (DistilBERT/GPT-2 LN bucket)",
+      "n_calls": 3,
+      "session_total_wall_ms": 81905,
+      "baseline_total_wall_ms": 89543,
+      "speedup": 1.09,
+      "session_per_call_breakdown": {
+        "ready_ms": 1741,
+        "first_ln_ms": 26395,
+        "subsequent_ln_avg_ms": 27741
+      },
+      "baseline_per_call_avg_ms": 29847,
+      "_note": "Persistent cs_python session vs per-call cs_python spawn pattern. Speedup is small (~10%) because per-LN simulator wall (~27s) dominates over Apptainer mount + SdkRuntime load (~3s combined). Earlier Day 5 PROFILE_FINDINGS estimate of 60s/LN was inflated by zombie cs_python contention; clean-CPU per-LN wall is ~30s. Real silicon projection unchanged: 9,366 cycles per LN at 850MHz = ~11µs (so cycle-accurate sim is ~2.5M× slower than projected silicon for this kernel — that's the silicon-pitch ratio).",
+      "raw_data": "benchmarks/ln_session_bench_distilbert_n16.json"
+    },
+    {
+      "model": "ViT-Base/16 (v1.20 Day 4 follow-on — 25 LayerNorms compiled, host verified)",
+      "layers": "25 LayerNorms folded from decomposed ONNX subgraphs (12 encoder × 2 + 1 final)",
+      "N": 197, "D": 768,
+      "dtype": "fp32",
+      "per_pe_cycles_per_layernorm": 9366,
+      "total_layernorm_cycles_per_inference": 234150,
+      "total_layernorm_us_at_850mhz": 275.5,
+      "bit_equivalent_vs_ort": "argmax identical (class 868); top-5 identical [868, 611, 599, 646, 767]; max abs err 2.38e-06; mean abs err 5.10e-07",
+      "_note": "Bit-exactness verified end-to-end with --host-only (numpy LN fallback, kept bit-equivalent because LN-on-PE was independently verified on DistilBERT Day 3). Full LN-on-PE simulator path for ViT was infeasible: bucket N=197 has ~12x DistilBERT's PE rectangle, extrapolated 25 min/LN x 25 LNs = ~10 hours per inference under WSL/Apptainer. Per-PE silicon cycles (9366) are identical across DistilBERT/GPT-2/ViT because the kernel is D-vectorized over the same D=768."
+    }
+  ],
+  "_blockers": {
+    "int16_quantization": "experiments/int16_sniff/RESULT.md — CSL 2.10.0 has no integer multiply primitives. Public SDK can't reach the WSE-2 INT16 hardware. Quantized GEMM closed.",
+    "attention_fusion": "experiments/attention_fusion_blocker.md — softmax requires @exp which doesn't exist in CSL 2.10.0. <math> module exposes only abs/inv/sqrt/invsqrt — no transcendentals. Bit-exact on-PE softmax is not buildable; polynomial approximation costs bit-exactness vs ORT."
+  },
+  "_observations": [
+    "FP16 path is consistently ~1.45-1.49x faster than FP32 on the same shape, matching the WSE-2 datasheet's 4 fmach/cycle vs 2 fmacs/cycle ratio (theoretical 2x; real ratio is lower because of fixed per-launch overhead).",
+    "tiny_mlp gemm_0 (M=32, K=64, width=1) baseline 4119 cycles. Theoretical FMA count: 32*64 = 2048 multiply-adds. Effective rate: ~0.5 FMA/cycle in fp32 — kernel has substantial setup/teardown overhead at this small scale.",
+    "bigger_mlp gemm_0 (M=128, K=256, width=4 i.e. M_per_pe=32) baseline 14295 cycles. Per-PE FMA count: 32*256 = 8192. Effective rate: ~0.57 FMA/cycle. Slightly better as the inner loop dominates more."
+  ]
+}

@@ -1,0 +1,119 @@
+// gemm_0_pe.csl — one PE in a width-W row-sharded first Gemm.
+//
+// Same WTT-AXPY-streaming pattern as v0.9.1, but supports up to 3 peer
+// outbound colors passing through this PE (rx=WEST, tx=EAST). The last
+// gemm_0 PE in a width=4 row needs to forward 3 peers; the first
+// forwards 0. Bools control which peer slots are active.
+
+param memcpy_params;
+param M:    i16;
+param K:    i16;
+param Cx:   color;
+param Ch:   color;     // own outbound
+
+// Up to 3 peer colors that may need WEST -> EAST passthrough on this PE.
+// When forward_peer_N is false, Ch_peer_N's value is ignored.
+param Ch_peer_1: color;
+param Ch_peer_2: color;
+param Ch_peer_3: color;
+
+param forward_x_east:     bool;
+param forward_peer_1: bool;
+param forward_peer_2: bool;
+param forward_peer_3: bool;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const recv_x_iq:  input_queue  = @get_input_queue(2);
+const send_h_oq:  output_queue = @get_output_queue(3);
+
+const recv_x_task_id: data_task_id =
+  if      (@is_arch("wse2")) @get_data_task_id(Cx)
+  else if (@is_arch("wse3")) @get_data_task_id(recv_x_iq);
+
+const send_y_task_id: local_task_id = @get_local_task_id(17);
+
+var W: [@as(i32, M) * @as(i32, K)]f32;
+var b: [M]f32;
+var y = @zeros([M]f32);
+
+var W_ptr: [*]f32 = &W;
+var b_ptr: [*]f32 = &b;
+
+var W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M });
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = M });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = M });
+
+const Ch_out_dsd = @get_dsd(fabout_dsd,
+  if (@is_arch("wse3")) .{
+    .extent = M,
+    .output_queue = send_h_oq,
+  } else .{
+    .fabric_color = Ch,
+    .extent = M,
+    .output_queue = send_h_oq,
+  });
+
+var num_recv_x: i16 = 0;
+
+task recv_x_task(x_val: f32) void {
+  if (num_recv_x == 0) {
+    var i: i16 = 0;
+    while (i < M) : (i += 1) {
+      y[i] = 0.0;
+    }
+    W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M });
+  }
+
+  @fmacs(y_dsd, y_dsd, W_col_dsd, x_val);
+  W_col_dsd = @increment_dsd_offset(W_col_dsd, M, f32);
+  num_recv_x += 1;
+  if (num_recv_x == K) {
+    @activate(send_y_task_id);
+  }
+}
+
+task send_y_task() void {
+  @fadds(y_dsd, y_dsd, b_dsd);
+
+  // Fused ReLU.
+  var i: i16 = 0;
+  while (i < M) : (i += 1) {
+    if (y[i] < 0.0) {
+      y[i] = 0.0;
+    }
+  }
+
+  @fmovs(Ch_out_dsd, y_dsd, .{ .async = true });
+  num_recv_x = 0;
+}
+
+comptime {
+  @bind_data_task(recv_x_task, recv_x_task_id);
+  @bind_local_task(send_y_task, send_y_task_id);
+
+  if (forward_x_east) {
+    @set_local_color_config(Cx, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP, EAST }}});
+  } else {
+    @set_local_color_config(Cx, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP }}});
+  }
+
+  @set_local_color_config(Ch, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST }}});
+
+  // Up to 3 peers passively forwarded WEST -> EAST.
+  if (forward_peer_1) {
+    @set_local_color_config(Ch_peer_1, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST }}});
+  }
+  if (forward_peer_2) {
+    @set_local_color_config(Ch_peer_2, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST }}});
+  }
+  if (forward_peer_3) {
+    @set_local_color_config(Ch_peer_3, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST }}});
+  }
+
+  @initialize_queue(recv_x_iq, .{ .color = Cx });
+  @initialize_queue(send_h_oq, if (@is_arch("wse3")) .{ .color = Ch } else .{});
+
+  @export_symbol(W_ptr, "W_0");
+  @export_symbol(b_ptr, "b_0");
+}

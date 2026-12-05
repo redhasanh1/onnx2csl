@@ -1,0 +1,16 @@
+{
+  "model": "public_models\\distilbert_simp.onnx",
+  "seq_len": 16,
+  "batch": 32,
+  "n_iters": 20,
+  "b1_min_ms": 19.193100044503808,
+  "b1_median_ms": 21.039300016127527,
+  "b1_mean_ms": 21.08226497657597,
+  "batched_min_ms": 19.079799996688962,
+  "batched_median_ms": 20.726650021970272,
+  "batched_mean_ms": 21.038439986295998,
+  "batched_per_sample_min_ms": 0.5962437498965301,
+  "throughput_samples_per_sec_min": 1677.1664276120903,
+  "speedup_batch_vs_sequential_min": 32.19002303644191,
+  "speedup_batch_vs_sequential_median": 32.48270221200373
+}

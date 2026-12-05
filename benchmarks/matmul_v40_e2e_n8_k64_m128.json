@@ -1,0 +1,23 @@
+{
+  "version": "v1.40",
+  "test": "MatMul-on-PE wiring end-to-end via cs_python (sim)",
+  "model": "tiny_mm: a:[8,64] -> Gemm(I) -> h_a; b:[64,M] -> Gemm(I) -> h_b; MatMul(h_a, h_b) -> y:[8,128]",
+  "shape": {"N": 8, "K": 64, "M": 128},
+  "compile_seconds": {"matmul": 4.9, "gemm_0": 3.4, "gemm_1": 3.4, "total": 11.7},
+  "orchestrator_wall_seconds": 245.62,
+  "matmul_step_trace": "MatMul/on-PE n8k64m128: a=(8, 64) b=(64, 128) -> (8, 128)  per-PE max_cyc=20589",
+  "cycles_max_per_pe": 20589,
+  "cycles_match_v39_standalone": true,
+  "max_abs_err_vs_numpy": 9.537e-06,
+  "max_rel_err_vs_numpy": 1.491e-04,
+  "pass": true,
+  "_notes": "v1.40 wiring adds zero kernel cycles — the cycle count (20,589) matches the v1.39 standalone bench at the same shape exactly. The 245s orchestrator wall is dominated by apptainer mount overhead: 2 Gemm session warmups + 1 MatMul per-call cs_python. On real silicon (no Apptainer / Simfabric), this wall collapses to the per-PE cycles divided by 850 MHz = 24.22 us per MatMul call.",
+  "_validates": [
+    "_emit_matmul_kernel produces a working compiled kernel",
+    "_MATMUL_RUN_LAYER cs_python driver loads --a/--b and runs",
+    "call_cs_python_matmul stages and dispatches correctly through the orchestrator",
+    "Manifest emission attaches on_pe + layer_dir + kernel_N/K/M",
+    "Runtime dispatcher (op=='MatMul' branch) correctly tiles, fires, and reads the result",
+    "Output bit-equivalent to numpy.matmul within fp32 noise (max abs err 9.5e-6)"
+  ]
+}

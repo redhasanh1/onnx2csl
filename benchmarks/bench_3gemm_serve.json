@@ -1,0 +1,18 @@
+{
+  "model": "3gemm_mlp_K16",
+  "host_only": false,
+  "prewarm": true,
+  "n_inferences": 3,
+  "elapsed_us_per_inference": [2200000.0, 1620000.0, 1620000.0],
+  "cold_us": 2200000.0,
+  "warm_us": [1620000.0, 1620000.0],
+  "warm_mean_us": 1620000.0,
+  "speedup_cold_over_warm": 1.358,
+  "_aux_timings": {
+    "compile_seconds_sequential": [4.6, 3.8, 3.6],
+    "prewarm_seconds_parallel": 1.43,
+    "ready_handshake_seconds": 1.81,
+    "total_wall_seconds": 20
+  },
+  "_notes": "v1.38 prewarm ON: 3 cs_python kernel sessions spawned in parallel via ThreadPoolExecutor. Inference 1 paid only the compute cost (~600ms/Gemm × 3 = 2.2s), no apptainer mount in the inference path. All 3 inferences succeeded. Compare to bench_3gemm_serve_noprewarm.json where the lazy-spawn path failed on inference 2 with a kernel stall."
+}

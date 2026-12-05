@@ -1,0 +1,70 @@
+// pe_program.csl (FP16 variant) — emitted by onnx2csl when --dtype fp16.
+//
+// Same row-shard structure as the f32 version, but the storage and
+// fmacs/fadds are FP16. WSE-2's datapath does 4 FP16 FMAs/cycle vs 2
+// FP32 FMAs/cycle, so this should give ~2x throughput on the hot loop.
+//
+// Output is FP16 too. The host driver reads FP16, converts to FP32 only
+// when handing to the next layer's input or to the user.
+
+param memcpy_params;
+param M_per_pe: i16;
+param K: i16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+// v1.16 always-on profiler (see gemm.csl for design notes).
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Per-PE storage. Column-major within each PE's W shard so column reads
+// are contiguous (same reasoning as the f32 kernel).
+var W: [@as(i32, M_per_pe) * @as(i32, K)]f16;
+var b: [M_per_pe]f16;
+var x: [K]f16;
+var y = @zeros([M_per_pe]f16);
+
+var W_ptr: [*]f16 = &W;
+var b_ptr: [*]f16 = &b;
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = M_per_pe });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = M_per_pe });
+
+// y_local = W_local @ x + b_local in FP16.
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  var W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M_per_pe });
+
+  var i: i16 = 0;
+  while (i < M_per_pe) : (i += 1) {
+    y[i] = @as(f16, 0.0);
+  }
+
+  for (@range(i16, K)) |k| {
+    @fmach(y_dsd, y_dsd, W_col_dsd, x[k]);
+    W_col_dsd = @increment_dsd_offset(W_col_dsd, M_per_pe, f16);
+  }
+  @faddh(y_dsd, y_dsd, b_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W_ptr, "W");
+  @export_symbol(b_ptr, "b");
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

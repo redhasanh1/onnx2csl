@@ -1,0 +1,48 @@
+// layout_batched_gemm.csl — wafer-parallel 1-Gemm + ReLU layout. v1.70 Day 2.
+//
+// Tiles a `width` x `batch_size` rectangle. Each row is one slice
+// running W @ x + b → ReLU on its own input. No collectives_2d (each
+// slice is independent).
+
+param batch_size: u16;
+param width:      u16;
+param M_per_pe:   u16;
+param K:          u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = width,
+  .height = batch_size,
+});
+
+layout {
+  @set_rectangle(width, batch_size);
+
+  var Px: u16 = 0;
+  while (Px < width) : (Px += 1) {
+    var Py: u16 = 0;
+    while (Py < batch_size) : (Py += 1) {
+      const memcpy_params = memcpy.get_params(Px);
+      @set_tile_code(Px, Py, "pe_program.csl", .{
+        .memcpy_params = memcpy_params,
+        .M_per_pe = @as(i16, M_per_pe),
+        .K = @as(i16, K),
+        .slice_id = Py,
+        .pe_in_slice = Px,
+      });
+    }
+  }
+
+  // Host-visible exports. W and b are staged once at session load
+  // (same per-PE shard for every slice); x is per-call (different
+  // per slice via memcpy_h2d_rowbcast); y is per-call output.
+  // tsc_start / tsc_end (Day 3) carry the per-PE cycle counter so
+  // the sweep can measure cycles_max(B) and verify inter-slice
+  // perf independence.
+  @export_name("W",         [*]f16, true);
+  @export_name("b",         [*]f16, true);
+  @export_name("x",         [*]f16, true);
+  @export_name("y",         [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

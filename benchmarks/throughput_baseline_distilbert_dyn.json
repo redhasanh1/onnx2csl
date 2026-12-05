@@ -1,0 +1,73 @@
+{
+  "build": "build_distilbert_dyn",
+  "onnx": "public_models/distilbert.onnx",
+  "batches": [
+    1,
+    4,
+    16
+  ],
+  "n_runs": 3,
+  "results": [
+    {
+      "batch": 1,
+      "transpiler_median_s": 1.5714970000553876,
+      "transpiler_per_inference_s": 1.5714970000553876,
+      "transpiler_inferences_per_s": 0.6363359268040314,
+      "transpiler_wall_s_each_run": [
+        1.4300696999998763,
+        1.5882827000459656,
+        1.5714970000553876
+      ],
+      "ort_median_s": 0.019514800049364567,
+      "ort_per_inference_s": 0.019514800049364567,
+      "ort_inferences_per_s": 51.243158908643885,
+      "transpiler_over_ort_ratio": 80.52847049829538,
+      "ort_wall_s_each_run": [
+        0.018732299911789596,
+        0.019779699970968068,
+        0.019514800049364567
+      ]
+    },
+    {
+      "batch": 4,
+      "transpiler_median_s": 2.101809300016612,
+      "transpiler_per_inference_s": 0.525452325004153,
+      "transpiler_inferences_per_s": 1.9031222290092569,
+      "transpiler_wall_s_each_run": [
+        1.850914999959059,
+        2.101809300016612,
+        2.1513887000037357
+      ],
+      "ort_median_s": 0.033486700034700334,
+      "ort_per_inference_s": 0.008371675008675084,
+      "ort_inferences_per_s": 119.4504085459311,
+      "transpiler_over_ort_ratio": 62.765494893155434,
+      "ort_wall_s_each_run": [
+        0.03193610010202974,
+        0.03501510003115982,
+        0.033486700034700334
+      ]
+    },
+    {
+      "batch": 16,
+      "transpiler_median_s": 1.9516203999519348,
+      "transpiler_per_inference_s": 0.12197627499699593,
+      "transpiler_inferences_per_s": 8.198315615267218,
+      "transpiler_wall_s_each_run": [
+        1.883655700017698,
+        1.9516203999519348,
+        2.1993642000015825
+      ],
+      "ort_median_s": 0.11589289992116392,
+      "ort_per_inference_s": 0.007243306245072745,
+      "ort_inferences_per_s": 138.0585006577969,
+      "transpiler_over_ort_ratio": 16.839861641908378,
+      "ort_wall_s_each_run": [
+        0.11533699999563396,
+        0.11967500008177012,
+        0.11589289992116392
+      ]
+    }
+  ],
+  "_note": "Both columns are CPU host work. Transpiler is the onnx2csl host-only numpy path; ORT is CPU provider with all graph optimizations. Neither involves Cerebras silicon or simulator. This baseline anchors lever 5 ('eliminating CPU dispatch') in docs/inference-architecture-cerebras-vs-cuda.md \u2014 it shows how much CPU dispatch overhead exists today on the transpiler stack, which is what gets eliminated when the same graph runs on-PE."
+}

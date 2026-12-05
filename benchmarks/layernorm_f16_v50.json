@@ -1,0 +1,38 @@
+{
+  "version": "v1.50",
+  "kernel": "layernorm_f16",
+  "N": 16,
+  "D": 768,
+  "eps": 1e-05,
+
+  "_status": "MEASUREMENT_PENDING",
+  "_status_note": "Kernels and simfab harness shipped 2026-05-09. The cycle/accuracy numbers below come from running tests/test_layernorm_f16_simfab.py::test_simfab_run_and_accuracy on the Linux SDK box. Until then this JSON documents the expected structure + thresholds — the test asserts cycles_max < 8000 and max_abs_err < 0.1.",
+
+  "cycles_max": null,
+  "cycles_min": null,
+  "cycles_mean": null,
+
+  "v1_19_f32_baseline": 9366,
+  "delta_cycles": null,
+  "delta_pct": null,
+  "speedup_vs_f32": null,
+
+  "max_abs_err_vs_f16_ref": null,
+  "max_rel_err_vs_f16_ref": null,
+  "argmax_stable": null,
+
+  "_invsqrt_path": "f32_fallback_unconditional",
+  "_eps_handling": "f32_eps_bits_u32_param_cast_to_f16_inside_kernel",
+  "_variance_stability": "to_be_measured",
+  "_silicon_projection_formula": "cycles_max / 850e6 * 1e6 = us_per_call",
+
+  "_caveat": "Pure-f16 reductions over D=768 with E[x^2] - mean^2 variance form. If max_abs_err > 0.1 (argmax-unstable) the v1.50 plan calls for a layernorm_f16mp.csl variant that upcasts the two reductions to f32. Track in the test failure log if it fires.",
+
+  "_storage_per_pe_kb": 10.5,
+  "_storage_baseline_kb": 21.0,
+  "_storage_headroom": "2x vs f32 — could double D before hitting 48 KB SRAM cap",
+
+  "_repro": "cd experiments/layernorm_f16_smoke && cslc layout.csl --params=N:16,D:768,eps_bits:925353900 --memcpy --channels=1 --arch=wse2 --fabric-dims=23,3 --fabric-offsets=4,1 -o out && python run_smoke.py --N 16 --D 768 --eps 1e-5 --bindir out --out-json metrics.json",
+
+  "_next": "v1.51: wire --dtype f16 through emit_cnn (op-type dispatch + host packing in cnn_emitter.py:2496+, auto-pick layernorm_f16 when --dtype f16). HARD DEADLINE: 2026-05-10."
+}

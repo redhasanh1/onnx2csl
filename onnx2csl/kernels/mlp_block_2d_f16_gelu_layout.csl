@@ -1,0 +1,82 @@
+// mlp_block_2d_f16_gelu_layout.csl — P_col × P_row fabric for 2D-grid
+// fused MLP block with GELU activation. v1.65 Day 18 #1c Phase 2.
+//
+// Same shape as mlp_block_2d_f16_layout.csl; passes through 8 GELU
+// polynomial coefficient bits to the PE program.
+
+param HIDDEN:   u16;
+param INTER:    u16;
+param H_per_pe: u16;
+param I_per_pe: u16;
+param B:        u16;
+param P_row:    u16;
+param P_col:    u16;
+
+param q0_bits: u32;
+param q1_bits: u32;
+param q2_bits: u32;
+param q3_bits: u32;
+param q4_bits: u32;
+param q5_bits: u32;
+param q6_bits: u32;
+param q7_bits: u32;
+
+comptime {
+  @comptime_assert(HIDDEN % P_row == 0);
+  @comptime_assert(INTER  % P_col == 0);
+  @comptime_assert(H_per_pe == HIDDEN / P_row);
+  @comptime_assert(I_per_pe == INTER  / P_col);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = P_col,
+  .height = P_row,
+});
+
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(P_col, P_row);
+
+  var Py: u16 = 0;
+  while (Py < P_row) : (Py += 1) {
+    var Px: u16 = 0;
+    while (Px < P_col) : (Px += 1) {
+      const memcpy_params = memcpy.get_params(Px);
+      const c2d_params = c2d.get_params(Px, Py, .{
+        .x_colors      = .{ @get_color(0),         @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+        .y_colors      = .{ @get_color(4),         @get_color(5) },
+        .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+      });
+      @set_tile_code(Px, Py, "pe_program.csl", .{
+        .memcpy_params = memcpy_params,
+        .c2d_params    = c2d_params,
+        .HIDDEN        = @as(i16, HIDDEN),
+        .INTER         = @as(i16, INTER),
+        .H_per_pe      = @as(i16, H_per_pe),
+        .I_per_pe      = @as(i16, I_per_pe),
+        .B             = @as(i16, B),
+        .q0_bits       = q0_bits,
+        .q1_bits       = q1_bits,
+        .q2_bits       = q2_bits,
+        .q3_bits       = q3_bits,
+        .q4_bits       = q4_bits,
+        .q5_bits       = q5_bits,
+        .q6_bits       = q6_bits,
+        .q7_bits       = q7_bits,
+      });
+      Px += 0;
+    }
+  }
+
+  @export_name("W1", [*]f16, true);
+  @export_name("W2", [*]f16, true);
+  @export_name("b1", [*]f16, true);
+  @export_name("b2", [*]f16, true);
+  @export_name("x",  [*]f16, true);
+  @export_name("y",  [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

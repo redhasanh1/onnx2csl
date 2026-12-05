@@ -1,0 +1,35 @@
+// matmul_layout.csl — 1xN PE strip, one PE per A row. v1.39.
+
+param N: i16;        // number of A rows (= seq_len in attention)
+param K: i16;        // inner dim
+param M: i16;        // output cols
+
+comptime {
+  @comptime_assert(N >= 1);
+  @comptime_assert(K >= 1);
+  @comptime_assert(M >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = N,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(N, 1);
+
+  for (@range(i16, N)) |t| {
+    @set_tile_code(t, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(t),
+      .K = K,
+      .M = M,
+    });
+  }
+
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("C", [*]f32, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

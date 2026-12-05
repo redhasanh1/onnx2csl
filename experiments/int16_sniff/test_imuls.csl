@@ -1,0 +1,26 @@
+// 4-line sniff test: does cslc accept @imuls / @imadds?
+// Expected: rejected (no integer multiply in CSL 2.10.0).
+
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var a = @zeros([4]i16);
+var b = @zeros([4]i16);
+var y = @zeros([4]i16);
+var y_ptr: [*]i16 = &y;
+
+const a_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a, .extent = 4 });
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = 4 });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = 4 });
+
+fn main() void {
+  // Try the obvious integer-multiply names. cslc will accept whichever
+  // (if any) exist; the rest produce "unknown builtin" errors.
+  @imuls(y_dsd, a_dsd, b_dsd);   // i16 elementwise multiply
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(y_ptr, "y");
+  @export_symbol(main);
+}

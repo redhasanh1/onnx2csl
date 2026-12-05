@@ -1,0 +1,38 @@
+// dwconv_f16_layout.csl — 1xC PE strip, FP16 variant. v1.65 Day 9.
+//
+// Same fabric layout as dwconv_layout.csl. Differences:
+//   * Data exports are [*]f16 instead of [*]f32.
+//   * b and y are length 2 per PE (1 real + 1 pad) so the u32-paired
+//     transfer doesn't need a special 1-element path.
+
+param C: i16;
+param K: i16;
+
+comptime {
+  @comptime_assert(C >= 1);
+  @comptime_assert(K >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = C,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(C, 1);
+
+  for (@range(i16, C)) |c| {
+    @set_tile_code(c, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(c),
+      .K = K,
+    });
+  }
+
+  @export_name("W", [*]f16, true);  // [C, K]
+  @export_name("b", [*]f16, true);  // [C, 2]  (1 real + 1 pad per PE)
+  @export_name("x", [*]f16, true);  // [C, K]  per-call patch slices
+  @export_name("y", [*]f16, true);  // [C, 2]  per-call outputs (real + pad)
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

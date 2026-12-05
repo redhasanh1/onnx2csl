@@ -1,0 +1,177 @@
+// gather_multi_chunked_f16.csl — multi-PE row-shard embedding-lookup
+// Gather with per-call N chunked into N_TILE-sized reduce passes.
+// v1.65 Day 18 #3 Phase 3.
+//
+// Phase 2 (gather_multi_f16.csl) sizes y_partial_f32 + y_reduced_f32
+// at N*D, which is the per-PE budget bottleneck at modest D. At
+// DistilBERT scale (D=768, N=16) that's 4*N*D = 49 KB per buffer and
+// won't fit — the picker correctly returns None.
+//
+// Phase 3 carves N into N_TILES = N / N_TILE chunks. Per tile:
+//   1. local_gather_tile: read indices[tile*N_TILE..(tile+1)*N_TILE],
+//      writes y_local[0..N_TILE*D] (zeros if not owner), upcasts to
+//      y_partial_f32[0..N_TILE*D].
+//   2. mpi_x.reduce_fadds N_TILE*D -> y_reduced_f32 on root PE 0.
+//   3. reduce_done: downcasts y_reduced_f32 -> y[tile*N_TILE*D..]
+//      on root, increments tile_idx, re-kicks the next tile or
+//      activates EXIT when tile_idx == N_TILES.
+//
+// Buffer sizes:
+//   data:           V_per_pe * D * 2  (sharded, static)
+//   indices:        N * 4             (full, per-call)
+//   y_local:        N_TILE * D * 2    (tile-sized)
+//   y_partial_f32:  N_TILE * D * 4    (tile-sized)
+//   y_reduced_f32:  N_TILE * D * 4    (tile-sized)
+//   y:              N * D * 2         (full, per-call output)
+//
+// Phase 2 is the N_TILE == N special case. This kernel is functionally
+// equivalent when N_TILE == N, but the tile-loop state machine is
+// distinct — to avoid regression risk on the Phase 2 kernel we ship
+// as a separate file. Emitter picks the right one per shape.
+//
+// Requires N % N_TILE == 0 (enforced at host pick + comptime assert).
+
+param memcpy_params;
+param c2d_params;
+
+param V:        i16;  // vocab size (must be divisible by P_col)
+param D:        i16;  // embedding dim
+param N:        i16;  // max indices per call
+param N_TILE:   i16;  // chunk size (must divide N)
+param V_per_pe: i16;  // V / P_col
+
+comptime {
+  @comptime_assert(N >= 1);
+  @comptime_assert(N_TILE >= 1);
+  @comptime_assert(N_TILE <= N);
+  @comptime_assert(@as(i16, @as(i16, N / N_TILE) * N_TILE) == N);
+}
+
+const N_TILES: i16 = N / N_TILE;
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+
+const EXIT:          local_task_id = @get_local_task_id(15);
+const reduce_done:   local_task_id = @get_local_task_id(16);
+
+// Static (loaded once at session warmup).
+var data: [@as(i32, V_per_pe) * @as(i32, D)]f16 align(16);
+
+// Per-call. Full size buffers (indices + y output).
+var indices: [N]                              u32 align(16);
+var y:       [@as(i32, N) * @as(i32, D)]      f16 align(16);
+
+// Tile-sized scratch.
+var y_local:        [@as(i32, N_TILE) * @as(i32, D)] f16 align(16);
+var y_partial_f32:  [@as(i32, N_TILE) * @as(i32, D)] f32 align(16);
+var y_reduced_f32:  [@as(i32, N_TILE) * @as(i32, D)] f32 align(16);
+
+var data_ptr:    [*]f16 = &data;
+var indices_ptr: [*]u32 = &indices;
+var y_ptr:       [*]f16 = &y;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var px: u16;
+var tile_idx: i16;
+
+fn local_gather_tile() void {
+  // Walk N_TILE indices starting at indices[tile_idx * N_TILE].
+  // For each n in 0..N_TILE: if this PE owns indices[start+n], copy
+  // the row; otherwise zero the slot. Then upcast to f32 partial.
+  const V_per_u32: u32 = @as(u32, V_per_pe);
+  const my_px_u32: u32 = @as(u32, px);
+  const tile_base: i16 = tile_idx * N_TILE;
+  for (@range(i16, N_TILE)) |tn| {
+    const global_n: i16 = tile_base + tn;
+    const idx: u32 = indices[global_n];
+    const owner: u32 = idx / V_per_u32;
+    const dst_off: i32 = @as(i32, tn) * @as(i32, D);
+    var dst_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &y_local[dst_off],
+      .extent = D,
+    });
+    if (owner == my_px_u32) {
+      const local_row: u32 = idx - owner * V_per_u32;
+      const src_off: i32 = @as(i32, @as(i16, @as(u16, local_row))) * @as(i32, D);
+      const src_dsd = @get_dsd(mem1d_dsd, .{
+        .base_address = &data[src_off],
+        .extent = D,
+      });
+      @mov16(dst_dsd, src_dsd);
+    } else {
+      var j: i16 = 0;
+      while (j < D) : (j += 1) {
+        y_local[dst_off + @as(i32, j)] = @as(f16, 0.0);
+      }
+    }
+  }
+  var i: i32 = 0;
+  const total: i32 = @as(i32, N_TILE) * @as(i32, D);
+  while (i < total) : (i += 1) {
+    y_partial_f32[i] = @as(f32, y_local[i]);
+  }
+}
+
+fn kick_tile_reduce() void {
+  mpi_x.reduce_fadds(0, @ptrcast([*]f32, &y_partial_f32),
+                         @ptrcast([*]f32, &y_reduced_f32),
+                         N_TILE * D, reduce_done);
+}
+
+task t_reduce_done() void {
+  // Downcast this tile's reduced partial into y[tile_idx*N_TILE*D..].
+  const out_base: i32 = @as(i32, tile_idx) * @as(i32, N_TILE) * @as(i32, D);
+  var i: i32 = 0;
+  const total: i32 = @as(i32, N_TILE) * @as(i32, D);
+  while (i < total) : (i += 1) {
+    y[out_base + i] = @as(f16, y_reduced_f32[i]);
+  }
+  tile_idx += 1;
+  if (tile_idx == N_TILES) {
+    timestamp.get_timestamp(&tsc_end);
+    timestamp.disable_tsc();
+    @activate(EXIT);
+  } else {
+    local_gather_tile();
+    kick_tile_reduce();
+  }
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+  mpi_x.init();
+  px = mpi_x.pe_id;
+  tile_idx = 0;
+  local_gather_tile();
+  kick_tile_reduce();
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(t_reduce_done, reduce_done);
+
+  @export_symbol(data_ptr,      "data");
+  @export_symbol(indices_ptr,   "indices");
+  @export_symbol(y_ptr,         "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

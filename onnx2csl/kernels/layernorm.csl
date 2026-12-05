@@ -1,0 +1,130 @@
+// layernorm.csl — on-PE LayerNormalization (v1.17 Phase 3a).
+//
+// Each PE handles ONE token from the [seq_len, D] activation. The
+// math is per-token, no cross-PE communication:
+//
+//     mean  = sum(x) / D
+//     var   = sum((x - mean)^2) / D
+//     y[i]  = (x[i] - mean) / sqrt(var + eps) * gamma[i] + beta[i]
+//
+// Layout (`layernorm_layout.csl`): 1xN strip, one PE per token.
+//
+// Storage per PE: x[D], gamma[D], beta[D], y[D], scratch[D]
+//   For D=768 (BERT-base / DistilBERT / ViT) that's 4*768*4 = 12KB
+//   activation + 1*768*4 = 3KB scratch + small. Well under 48KB SRAM.
+//
+// gamma and beta are PER-MODEL (same across all tokens) but our PE
+// memory model assigns them per-PE — host can rowbcast them once
+// per session via memcpy_h2d_rowbcast since every PE wants the same
+// values. (Cheap: 2*D floats once.)
+
+param memcpy_params;
+
+param D: i16;       // d_model (per-token feature size)
+param eps_bits: u32; // f32 epsilon as a u32 bit pattern (passed via cslc --params)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+// v1.16 always-on profiler.
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var x:            [D]f32;
+var gamma:        [D]f32;
+var beta:         [D]f32;
+var y:            [D]f32;
+var scratch:      [D]f32;  // x*x for variance reduction; later x*scaled_gamma
+var scaled_gamma: [D]f32;  // gamma * denom
+var scaled_beta:  [D]f32;  // beta - mean * denom * gamma
+
+var x_ptr:     [*]f32 = &x;
+var gamma_ptr: [*]f32 = &gamma;
+var beta_ptr:  [*]f32 = &beta;
+var y_ptr:     [*]f32 = &y;
+
+// Reciprocal of D, baked in at compile time so we avoid a runtime
+// division for the mean. (math.inv(D) once is fine but inlining is
+// cheaper.)
+const inv_D: f32 = 1.0 / @as(f32, D);
+
+// Reinterpret the u32 epsilon bits as f32. Lets us pass a bit-exact
+// fp32 epsilon (e.g. 1e-5 = 0x3727c5ac) via cslc --params=eps_bits.
+const eps: f32 = @bitcast(f32, eps_bits);
+
+const x_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &x,            .extent = D });
+const y_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &y,            .extent = D });
+const gamma_dsd        = @get_dsd(mem1d_dsd, .{ .base_address = &gamma,        .extent = D });
+const beta_dsd         = @get_dsd(mem1d_dsd, .{ .base_address = &beta,         .extent = D });
+const scratch_dsd      = @get_dsd(mem1d_dsd, .{ .base_address = &scratch,      .extent = D });
+const scaled_gamma_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scaled_gamma, .extent = D });
+const scaled_beta_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &scaled_beta,  .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // v1.19 DSD-vectorized LayerNorm. Algebraic identity:
+  //
+  //   y = (x - mean) * denom * gamma + beta
+  //     = x * (denom * gamma) + (beta - mean * denom * gamma)
+  //     = x * scaled_gamma     + scaled_beta
+  //
+  // We never materialize the centered (x - mean) vector — instead
+  // we precompute scaled_gamma and scaled_beta, then a single fmacs
+  // does the final fused multiply-add. Variance is computed via the
+  // identity var = E[x^2] - mean^2 so we don't need a centered
+  // scratch buffer for the squared sum either. Numerically this is
+  // less stable than the centered form for inputs with large mean
+  // and tiny variance, but for transformer activations (mean near 0)
+  // it's bit-exact within fp32 epsilon.
+
+  // Step 1: sum_x reduction -> mean
+  var sum_x: f32 = 0.0;
+  @fadds(&sum_x, sum_x, x_dsd);
+  const mean: f32 = sum_x * inv_D;
+
+  // Step 2: scratch = x * x  (elementwise vector multiply)
+  @fmuls(scratch_dsd, x_dsd, x_dsd);
+
+  // Step 3: sum(x^2) reduction
+  var sum_xx: f32 = 0.0;
+  @fadds(&sum_xx, sum_xx, scratch_dsd);
+  const e_xx: f32 = sum_xx * inv_D;
+  const variance: f32 = e_xx - mean * mean;
+
+  // Step 4: denom = invsqrt(var + eps)
+  const denom: f32 = math.invsqrt_f32(variance + eps);
+
+  // Step 5: scaled_gamma = gamma * denom  (DSD * scalar)
+  @fmuls(scaled_gamma_dsd, gamma_dsd, denom);
+
+  // Step 6: scaled_beta = beta - mean * denom * gamma
+  //                     = beta + gamma * (-mean * denom)     (single fmacs)
+  const neg_mean_denom: f32 = -mean * denom;
+  @fmacs(scaled_beta_dsd, beta_dsd, gamma_dsd, neg_mean_denom);
+
+  // Step 7: scratch = x * scaled_gamma  (elementwise)
+  @fmuls(scratch_dsd, x_dsd, scaled_gamma_dsd);
+
+  // Step 8: y = scaled_beta + scratch
+  @fadds(y_dsd, scaled_beta_dsd, scratch_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr,     "x");
+  @export_symbol(gamma_ptr, "gamma");
+  @export_symbol(beta_ptr,  "beta");
+  @export_symbol(y_ptr,     "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

@@ -1,0 +1,110 @@
+{
+  "version": "v1.65 Day 18 #3 Phase 5 — MILESTONE",
+  "experiment": "DistilBERT embedding lookup routes through on-PE Gather via host-tiled multi-PE row-shard kernel",
+  "_status": "SHIPPED. Real DistilBERT V=30522 D=768 N=16 Gather now routes through gather_multi_host_tiled at P_col=2048 N_HOST_TILE=1. Phase 3 chunked the compute loop but kept on-PE y[N*D]=24 KB — that was the final bottleneck. Phase 5 collapses on-PE y to N_HOST_TILE*D and loops the kernel from the host, streaming tiles back per launch. Embedding lookup joins MLP + attention LN/GELU as on-PE for the full DistilBERT inference pipeline.",
+
+  "_question": "Phase 3 (chunked-N internal reduce) unlocked V=4096 D=128 N=32 but rejected V=30522 D=768 N=16 because y[N*D]=24 KB on every PE plus the padded data shard (15*768*2=23 KB at P_col=2048) overflows the 40 KB budget. What's the smallest design change that drops y[N*D] without rewriting the kernel?",
+  "_answer": "Compile the existing Phase 2 multi kernel with N := N_HOST_TILE (e.g., 1) and let the HOST loop N_HOST/N_HOST_TILE times per call. Per-PE y collapses to N_HOST_TILE*D = 1.5 KB at DistilBERT scale. The kernel is unchanged — only the host-side per-call protocol differs. Each launch broadcasts one tile's worth of indices, reads back one tile of y from root PE, host concatenates.",
+
+  "the_dispatch_ladder": {
+    "1_single_PE":  "data + y + indices fit on one PE          -> 'gather_single'",
+    "2_multi_PE":   "row-shard, full N partial scratch fits      -> 'gather_multi' (Phase 2)",
+    "3_chunked":    "row-shard, tile N inside kernel             -> 'gather_multi_chunked' (Phase 3)",
+    "4_host_tiled": "row-shard, tile N from host                 -> 'gather_multi_host_tiled' (Phase 5) NEW",
+    "5_host":       "none fit                                     -> numpy.take fallback"
+  },
+
+  "phase_5_implementation": {
+    "no_new_kernel_file": "Reuses onnx2csl/kernels/gather_multi_f16.csl + gather_multi_f16_layout.csl unchanged. cslc is invoked with --params=N:N_HOST_TILE (instead of N:N_caller).",
+    "picker": {
+      "name": "_pick_gather_grid_host_tiled",
+      "key_change_vs_phase2": "uses CEIL-div for V_per_pe so V need not divide P_col (DistilBERT V=30522 only divides P=2 among power-of-2 candidates)",
+      "search": "smallest P_col first; at each viable P_col try largest N_HOST_TILE first (fewer host launches)",
+      "budget": "4*N_HOST_TILE + 4*N_HOST_TILE*D + 8*N_HOST_TILE*D + V_per_pe*D*2 <= 40 KB"
+    },
+    "emit_helper": "_emit_gather_multi_host_tiled_kernel writes layout.csl + pe_program.csl (Phase 2 files), commands.sh with --params N:N_HOST_TILE, and meta.json with kernel_kind='gather_multi_host_tiled' + N_HOST + N_HOST_TILE",
+    "pool_runner": "Loops N_HOST/N_HOST_TILE times per call. Per iteration: memcpy_h2d_rowbcast(indices slice), launch, memcpy_d2h(y_tile from root PE only). Accumulates into y_full host buffer; reports cycles_max = sum(per-tile-max) since launches are sequential.",
+    "loader_padding": "When V_per_pe*P_col > V (DistilBERT), zero-pads the embedding table rows to V_per_pe*P_col before sharding. Caller responsible for indices being in [0, V_actual)."
+  },
+
+  "distilbert_routing": {
+    "vocab": 30522,
+    "embedding_dim": 768,
+    "seq_len_N": 16,
+    "chosen_kernel": "gather_multi_host_tiled",
+    "P_col": 2048,
+    "V_per_pe": 15,
+    "padded_V": "15 * 2048 = 30720 (padded with 198 zero rows)",
+    "N_HOST_TILE": 1,
+    "host_launches_per_call": 16,
+    "per_PE_storage": {
+      "data_shard":     "15 * 768 * 2 = 23040 B",
+      "indices":        "1 * 4 = 4 B",
+      "y_local":        "1 * 768 * 2 = 1536 B",
+      "y_partial_f32":  "1 * 768 * 4 = 3072 B",
+      "y_reduced_f32":  "1 * 768 * 4 = 3072 B",
+      "y_output":       "1 * 768 * 2 = 1536 B (per-tile, not full N)",
+      "total":          "approximately 32 KB — under 40 KB budget"
+    },
+    "_per_PE_storage_pre_phase5": {
+      "y_output_full_N":  "16 * 768 * 2 = 24576 B (Phase 3 had this; that's the bottleneck)",
+      "total_phase3":     "approximately 55 KB — OVER budget"
+    }
+  },
+
+  "on_PE_coverage_for_distilbert_now": {
+    "FusedMlp":     6,
+    "FusedLnAdd":  12,
+    "Gelu":         1,
+    "LayerNorm":    2,
+    "Gather":       1,
+    "_remaining_host_ops": [
+      "MatMul (Q@K^T, P@V): 12 (attention)",
+      "Softmax: 6",
+      "Div / Where / Equal / Reshape / Transpose / Add / Expand"
+    ]
+  },
+
+  "tests": {
+    "new_file": "tests/test_v165_day18_gather_multi_host_tiled_wiring.py",
+    "count": 20,
+    "areas": [
+      "picker unlocks DistilBERT (single/multi/chunked all return None for V=30522 D=768 N=16; host-tiled returns (P=2048, N_HOST_TILE=1))",
+      "picker handles non-divisible V via ceil-div + zero-pad",
+      "picker prefers largest N_HOST_TILE at chosen P_col (fewest launches)",
+      "kernel emit reuses Phase 2 files byte-identical (read_bytes equality)",
+      "kernel emit writes commands.sh with N:N_HOST_TILE (NOT N:N_caller)",
+      "kernel emit rejects fp32 + indivisible N_HOST_TILE",
+      "emit_cnn dispatch ladder: prefers Phase 2 over Phase 5; prefers Phase 3 over Phase 5; routes DistilBERT to Phase 5",
+      "pool: load/run dispatch + N_HOST + N_HOST_TILE surfaced in state; runner loops n_tiles times per call with per-tile broadcast + readback; reports cycles_max as sum of per-tile costs",
+      "auto-pick routes DistilBERT to Phase 5 with 'host-tiled' + 'N_HOST_TILE=' + 'host launches' annotations; skips correctly when D is genuinely too large"
+    ],
+    "stale_tests_updated": [
+      "test_v165_day12_13_gather_wiring.test_emit_cnn_gather_oversized_falls_back -> _escalates_through_ladder (Phase 5 now picks it up)",
+      "test_v165_day17_auto_pick.test_auto_pick_distilbert_vocab_gather_off -> _routes_phase5_host_tiled (no longer 'off')",
+      "test_v165_day18_gather_multi_wiring.test_emit_cnn_unfittable_falls_back_to_host -> _distilbert_routes_to_phase5_host_tiled",
+      "test_v165_day18_gather_multi_chunked_wiring.test_auto_pick_skips_when_y_too_big -> test_auto_pick_phase3_alone_skips_distilbert (scoped to Phase 3 picker in isolation)"
+    ],
+    "full_suite": "453 passed, 4 skipped (was 433 passed, 4 skipped before Phase 5)"
+  },
+
+  "_caveats": [
+    "The host-tiled kernel is the Phase 2 kernel compiled with smaller N — it's structurally tested by the Day 18-1 + Day 18-2 commits which validated gather_multi_f16.csl at tiny shape. The N_HOST_TILE=1 case in particular hasn't been simfab-verified end-to-end; queued as Phase 6 work.",
+    "Per-call wall cycles at DistilBERT scale = 16 launches * (rowbcast indices + reduce_fadds at P_col=2048 + d2h y_tile). Each launch is sequential (blocking SDK call); no overlap. Phase 5 trades launch overhead for SRAM budget headroom — typical price for host-tiled designs.",
+    "P_col=2048 strip occupies 2048 columns of WSE-2 fabric for the embedding lookup alone. With DistilBERT FFN already using 32x32=1024 PEs per FusedMlp block + LN/GELU strips, fabric pressure may matter when scheduling multiple inferences in flight; SUMMA-style time-multiplexing already handles that case.",
+    "N_HOST_TILE=1 means 16 host launches per Gather call at DistilBERT N=16. Larger N_HOST_TILE (e.g., 2) would halve launches but pushes per-PE memory closer to budget; picker correctly favors the largest viable tile.",
+    "The picker's V_per_pe via ceil-div diverges from Phase 2/3 (which use floor + V%P_col==0 guard). Padding cost is bounded by P_col-1 wasted rows per PE; for DistilBERT this is 30720-30522 = 198 zero-padded rows = 297 KB of dead embedding storage spread across the fabric."
+  ],
+
+  "_next": [
+    "Phase 6: simfab smoke through the pool at V=30522 D=768 N=16 P_col=2048 N_HOST_TILE=1 — end-to-end correctness vs numpy take + per-tile cycle capture.",
+    "Cross-cutting: extend Phase 2 and Phase 3 emitters to also accept padded V (currently they enforce V%P_col==0). That would let some moderate-vocab + small-N shapes pick Phase 2/3 with less host overhead.",
+    "Cycle measurement: compare per-call wall cycles between Phase 5 (DistilBERT N=16 -> 16 host launches at N_HOST_TILE=1) and a hypothetical 'CSL Phase 3' that holds y on PE 0 only (would need conditional CSL allocation). Phase 5 may already be the right tradeoff given launch costs scale linearly while the SRAM saving is large."
+  ],
+
+  "_repro": [
+    "python -m pytest tests/test_v165_day18_gather_multi_host_tiled_wiring.py -v",
+    "python -m pytest tests/ -q   # 453 passed, 4 skipped",
+    "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --auto --auto-seq-len 16 --output build/  # auto-pick picks gather_multi_host_tiled"
+  ]
+}

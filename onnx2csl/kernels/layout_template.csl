@@ -1,0 +1,53 @@
+// layout_template.csl — emitted by onnx2csl for a single Gemm layer.
+//
+// v0.5 design: 1xW linear array of PEs. Each PE owns rows_per_pe rows
+// of W (row-sharded), the full input vector x, and its slice of bias b.
+// Each PE computes its slice of y = W @ x + b independently and the
+// host gathers the y slices back via memcpy_d2h.
+//
+// Compile flags emitted by emitter.py into commands.sh:
+//   --params=M_per_pe:<R>,K:<K>,width:<W>
+//   --memcpy --channels=1 --arch=wse2 --fabric-dims=<W+7>,3 --fabric-offsets=4,1
+//
+// i16 (not u16) on size params so the DSD's tensor_access expression
+// `W[i*K]` type-checks; CSL's mem1d_dsd builder requires signed indices
+// and will not auto-cast.
+
+param M_per_pe: i16;  // rows of W on this PE
+param K:        i16;  // input dim (cols of W and length of x)
+param width:    i16;  // number of PEs in the row
+
+comptime {
+  @comptime_assert(M_per_pe >= 1);
+  @comptime_assert(K >= 1);
+  @comptime_assert(width >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = width,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(width, 1);
+
+  for (@range(i16, width)) |x| {
+    @set_tile_code(x, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(x),
+      .M_per_pe = M_per_pe,
+      .K = K,
+    });
+  }
+
+  // Host memcpy targets. W and b are sharded per PE; x is replicated.
+  @export_name("W", [*]f32, true);  // [width, M_per_pe * K] flat per PE
+  @export_name("b", [*]f32, true);  // [width, M_per_pe] flat per PE
+  @export_name("x", [*]f32, true);  // [width, K] (replicated copies)
+  @export_name("y", [*]f32, true);  // [width, M_per_pe] flat per PE (host concatenates)
+  // v1.16 profiler: per-PE TSC start/end, 3 u16 words each (48-bit cycle counter).
+  // Host can ignore these (existing run_layer.py works) or memcpy_d2h them
+  // for per-PE cycle counts.
+  @export_name("tsc_start", [*]u16, true);  // [width, 3]
+  @export_name("tsc_end",   [*]u16, true);  // [width, 3]
+  @export_name("main", fn()void);
+}

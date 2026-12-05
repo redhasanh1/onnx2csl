@@ -1,0 +1,18 @@
+// relu.csl — placeholder for v1.
+//
+// In v0 the host driver applies ReLU in numpy between WSE-resident Gemm
+// layers. This file exists as the design target for moving ReLU on-chip
+// in v1, where the activation will fuse into the producer Gemm or run
+// as its own tiny single-PE kernel.
+//
+// Reference implementation (v1):
+//
+//   var i: u16 = 0;
+//   while (i < N) : (i += 1) {
+//     if (x[i] < 0.0) { x[i] = 0.0; }
+//   }
+//
+// Vectorized v1+ implementation will use a DSD with a max-with-zero
+// builtin once we confirm which CSL fabric primitive is the right fit.
+
+// Intentionally empty for v0.

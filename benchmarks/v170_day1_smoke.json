@@ -1,0 +1,35 @@
+{
+  "version": "v1.70 Day 1",
+  "kernel": "batched_skeleton (B independent slices, no compute)",
+  "_status": "PASS first try — wafer-parallel layout works at B=2",
+
+  "shape": {
+    "batch_size": 2,
+    "width": 2,
+    "total_pes": 4
+  },
+  "compile_target": "wse2 simfab, fabric-dims=9,4 fabric-offsets=4,1",
+
+  "compile_status": "PASS",
+  "run_status": "PASS",
+  "_correctness_check": "Each PE wrote (slice_id, pe_in_slice) to its mailbox; host read-back matched expected for all 4 PEs.",
+
+  "_design_decisions_validated": [
+    "collectives_2d is NOT used — verified via test_v170_layout_skips_collectives_2d",
+    "Per-tile parameterization via @set_tile_code(Px, Py, ..., {.slice_id=Py, .pe_in_slice=Px}) works",
+    "memcpy_d2h to host successfully reads each PE's per-PE buffer",
+    "Single launch fills B*W = 4 PE mailboxes simultaneously"
+  ],
+
+  "_what_this_proves": "B independent regions of the wafer can run different code (parameterized by Py) in one launch with no inter-slice fabric. Day 2 layers compute on top of this proven slice-isolation pattern.",
+
+  "_what_this_doesnt_prove": [
+    "Cycle parity vs single-instance — Day 3 measures",
+    "Compute correctness — Day 2 adds a real forward pass",
+    "Scaling to B=32 — Day 3 measurement at B=2 sets the per-slice baseline; Day 5 measures B=2,4,8,16,32"
+  ],
+
+  "_repro": "wsl -d Ubuntu -- bash with: cslc layout.csl --params=batch_size:2,width:2 --memcpy --channels=1 --arch=wse2 --fabric-dims=9,4 --fabric-offsets=4,1 -o out && cs_python run_smoke.py --batch-size 2 --width 2 --bindir out",
+
+  "_next": "Day 2: replace pe_program_batched_skeleton.csl with a per-slice forward-pass kernel (1 Gemm + ReLU). Each PE owns weights, processes its slice's input, produces output. Test 2 different inputs -> 2 different outputs in one launch."
+}

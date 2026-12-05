@@ -1,0 +1,8377 @@
+"""CNN emit path: Conv -> ReLU -> Flatten -> Gemm chains.
+
+Each Conv layer compiles to a single-Gemm kernel (the standard gemm.csl)
+with K = in_channels * kernel_h * kernel_w, M = out_channels. The host
+driver does im2col on the input feature map, then runs the kernel
+out_h * out_w times — once per output spatial position — accumulating
+results into [out_c, out_h, out_w].
+
+Each Gemm layer reuses the multi-PE row-sharded build from emitter.emit()
+but with a Conv-aware top-level run.py that walks the manifest and applies
+the right host transformation (im2col before Conv, identity before Gemm,
+host-side ReLU and Flatten between layers).
+
+Width=4 sharding for Gemm, width=1 for Conv (Conv's M is small — typically
+out_channels = 8..64 — so single-PE is fine and avoids the fabric routing
+complexity for now). v1.1 will multi-PE-shard Conv layers too.
+"""
+from __future__ import annotations
+
+import json
+import math
+import shutil
+from pathlib import Path
+
+import numpy as np
+
+from .emitter import (
+    KERNELS_DIR,
+    PER_PE_BUDGET,
+    _copy_kernel,
+    _emit_commands_sh,
+    _emit_run_layer,
+    _pad_gemm,
+    _pick_width,
+)
+from .parser import (
+    AvgPoolLayer, BinaryOpLayer, CastLayer, ClipLayer, ConcatLayer,
+    ConstantOfShapeLayer, ConvLayer, EqualLayer, ExpandLayer, FlattenLayer,
+    FusedAttentionLayer, FusedLnAddLayer, FusedMlpLayer, GatherLayer, GeluLayer, GemmLayer, GreaterLayer,
+    IdentityLayer, LayerNormLayer, MatMulLayer, MaxPoolLayer, OrtFallbackLayer,
+    ParsedModel, PowLayer, RangeLayer, ReduceMeanLayer, ReluLayer,
+    ReshapeLayer, ResidualAddLayer, RmsNormLayer, ScatterNDLayer,
+    ShapeLayer, SliceLayer, SoftmaxLayer, SplitLayer, SqueezeLayer,
+    SubLayer, TransposeLayer, TriluLayer, UnaryOpLayer, UnsqueezeLayer,
+    WhereLayer,
+)
+
+
+class CNNEmitError(NotImplementedError):
+    pass
+
+
+def _conv_to_gemm_meta(conv: ConvLayer, width: int, rows_per_pe: int, m_padded: int,
+                        dtype: str = "fp32") -> dict:
+    return {
+        "M_real": conv.gemm_out_dim,
+        "M_padded": m_padded,
+        "K": conv.gemm_in_dim,
+        "width": width,
+        "rows_per_pe": rows_per_pe,
+        "dtype": dtype,
+        "op": "Conv",
+        "in_channels": conv.in_channels,
+        "out_channels": conv.out_channels,
+        "kernel_h": conv.kernel_h,
+        "kernel_w": conv.kernel_w,
+        "stride_h": conv.stride_h,
+        "stride_w": conv.stride_w,
+        "pad_h": conv.pad_h,
+        "pad_w": conv.pad_w,
+    }
+
+
+# v1.51: dtype-aware kernel/layout file selectors for the static-weight Gemm
+# shape (used by both standalone Gemm steps and Conv layers, since Conv lowers
+# to a sharded GEMV against the static weight). See onnx2csl/kernels/ for the
+# fp16 siblings (gemm_fp16.csl, layout_template_fp16.csl).
+def _gemm_kernel_files(dtype: str) -> tuple[str, str]:
+    if dtype == "fp16":
+        return ("layout_template_fp16.csl", "gemm_fp16.csl")
+    return ("layout_template.csl", "gemm.csl")
+
+
+def _emit_conv_layer(layer_dir: Path, conv: ConvLayer, dtype: str = "fp32") -> None:
+    """A Conv layer compiles to the same gemm.csl kernel + layout we use for
+    a Gemm. The host wrapper does im2col, then issues one GEMV per output
+    spatial position. Width is picked so the per-PE weight shard fits in
+    SRAM — small early convs run width=1, deep stage 4 convs (M=512,
+    K=4608) need width=512 to fit under the budget.
+
+    v1.51: under dtype="fp16" the kernel files swap to gemm_fp16.csl /
+    layout_template_fp16.csl. The runtime path needs the per-call f16
+    pack/unpack handled by emitter._RUN_LAYER_TEMPLATE_FP16 (used for
+    standalone Gemm); Conv-via-im2col routes through the same sharded
+    Gemm contract so the same kernels apply.
+    """
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    layout_file, kernel_file = _gemm_kernel_files(dtype)
+    _copy_kernel(layout_file, layer_dir / "layout.csl")
+    _copy_kernel(kernel_file, layer_dir / "pe_program.csl")
+
+    M = conv.gemm_out_dim
+    K = conv.gemm_in_dim
+    width, rows_per_pe = _pick_width(M, K)
+    m_padded = rows_per_pe * width
+
+    # Reshape W to [M, K] row-major; pad rows to m_padded so each PE owns
+    # exactly rows_per_pe rows (zero-padding at the bottom contributes 0
+    # to the output and is sliced off on d2h via M_real).
+    W_2d = conv.reshape_weight_to_2d()
+    if m_padded > M:
+        W_2d = np.concatenate(
+            [W_2d, np.zeros((m_padded - M, K), dtype=W_2d.dtype)], axis=0
+        )
+        b = np.concatenate(
+            [conv.bias, np.zeros((m_padded - M,), dtype=conv.bias.dtype)], axis=0
+        )
+    else:
+        b = conv.bias
+    np.savez(layer_dir / "weights.npz", W=W_2d, b=b)
+
+    (layer_dir / "meta.json").write_text(
+        json.dumps(_conv_to_gemm_meta(conv, width, rows_per_pe, m_padded, dtype=dtype), indent=2),
+        encoding="utf-8",
+    )
+
+    fabric_w = width + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: compile Conv {conv.name} (dtype={dtype})
+#   GEMV per spatial position: M={M} (padded {m_padded}, sharded width={width},
+#   rows_per_pe={rows_per_pe}), K={K}
+#   (in_c={conv.in_channels}, out_c={conv.out_channels}, kernel={conv.kernel_h}x{conv.kernel_w},
+#    stride={conv.stride_h}x{conv.stride_w}, pad={conv.pad_h}x{conv.pad_w})
+set -eu
+
+cslc layout.csl \\
+    --params=M_per_pe:{rows_per_pe},K:{K},width:{width} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    _emit_run_layer(layer_dir, dtype=dtype)
+
+    # Conv-aware host driver: receives a [N, in_c*kh*kw] im2col matrix and
+    # returns [N, out_c]. The top-level orchestrator does im2col and the
+    # output reshape; this layer driver runs N GEMVs (one per position).
+    (layer_dir / "run_layer.py").write_text(_CONV_RUN_LAYER, encoding="utf-8")
+
+
+_CONV_RUN_LAYER = '''"""Per-position Conv kernel driver, multi-PE row-sharded.
+
+Receives a [N, K] im2col matrix and emits [N, M_real] outputs. Weights are
+sharded across width PEs by row (each PE owns rows_per_pe rows in
+column-major), staged once per session. The im2col patch x for each
+position is broadcast to all PEs via memcpy_h2d_rowbcast.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime,
+    MemcpyDataType,
+    MemcpyOrder,
+)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    weights = np.load(here / "weights.npz")
+
+    width = int(meta["width"])
+    rows_per_pe = int(meta["rows_per_pe"])
+    M_padded = int(meta["M_padded"])
+    M_real = int(meta["M_real"])
+    K = int(meta["K"])
+
+    W = weights["W"].astype(np.float32)  # [M_padded, K] row-major
+    b = weights["b"].astype(np.float32)  # [M_padded]
+
+    # Per-PE column-major shards: W[pe, k, row] = W_2d[pe*rows_per_pe + row, k]
+    W_shards = W.reshape(width, rows_per_pe, K)
+    W_col_major = np.ascontiguousarray(np.transpose(W_shards, (0, 2, 1))).ravel()
+    b_sharded = b.reshape(width, rows_per_pe).ravel()
+
+    X = np.load(input_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[1] != K:
+        raise ValueError(f"input shape {X.shape} != (*, {K})")
+    N = X.shape[0]
+
+    runner = SdkRuntime("out")
+    sym_W = runner.get_id("W"); sym_b = runner.get_id("b")
+    sym_x = runner.get_id("x"); sym_y = runner.get_id("y")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sym_W, W_col_major,
+        0, 0, width, 1, rows_per_pe * K, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_b, b_sharded,
+        0, 0, width, 1, rows_per_pe, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    Y = np.zeros((N, M_real), dtype=np.float32)
+    y_padded = np.zeros(width * rows_per_pe, dtype=np.float32)
+    for i in range(N):
+        runner.memcpy_h2d_rowbcast(sym_x, X[i],
+            0, 0, width, 1, K, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+            order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        runner.memcpy_d2h(y_padded, sym_y,
+            0, 0, width, 1, rows_per_pe, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+            order=MemcpyOrder.ROW_MAJOR)
+        Y[i] = y_padded[:M_real]
+
+    runner.stop()
+    np.save(output_path, Y)
+    print(f"conv layer: {N} positions x M={M_real} x K={K} (width={width}) -> {Y.shape}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_LAYERNORM_RUN_LAYER = '''"""On-PE LayerNorm driver.
+
+Reads a [N, D] f32 input (already flattened to 2D by the
+orchestrator) and writes [N, D] f32 output. The kernel is pinned
+at compile time to specific N and D — the orchestrator filters
+shape mismatches before invoking us.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    # Weights (gamma, beta) live in the parent layer_dir when the kernel
+    # is bucketed (v1.20: layernorm_<i>/n<N>/...). Single-bucket builds
+    # (v1.18) keep weights alongside the kernel; check both.
+    weights_path = here / "weights.npz"
+    if not weights_path.exists():
+        weights_path = here.parent / "weights.npz"
+    weights = np.load(weights_path)
+    N = int(meta["kernel_N"])
+    D = int(meta["D"])
+    gamma_1d = weights["gamma"].astype(np.float32).reshape(-1)
+    beta_1d  = weights["beta"].astype(np.float32).reshape(-1)
+    if gamma_1d.size != D or beta_1d.size != D:
+        raise ValueError(f"weights gamma/beta shape mismatch: D={D} got {gamma_1d.size},{beta_1d.size}")
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+
+    # gamma and beta are tiled per-PE (each token's PE wants the same vector).
+    gamma_n = np.tile(gamma_1d, (N, 1))
+    beta_n  = np.tile(beta_1d,  (N, 1))
+
+    runner = SdkRuntime("out")
+    sym_x     = runner.get_id("x")
+    sym_gamma = runner.get_id("gamma")
+    sym_beta  = runner.get_id("beta")
+    sym_y     = runner.get_id("y")
+    sym_tsc_s = runner.get_id("tsc_start")
+    sym_tsc_e = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sym_gamma, gamma_n.ravel(), 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_beta,  beta_n.ravel(),  0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_x,     x.ravel(),       0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_buf = np.zeros(N * D, dtype=np.float32)
+    runner.memcpy_d2h(y_buf, sym_y, 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sym_tsc_s, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, sym_tsc_e, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    np.save(output_path, y_buf.reshape(N, D))
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"layernorm: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} min={int(elapsed.min())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_LAYERNORM_RUN_LAYER_FP16 = '''"""On-PE LayerNorm driver — FP16 variant. v1.51.
+
+Reads a [N, D] f32 input (already flattened to 2D by the orchestrator),
+casts it to f16, packs as u32-pairs (since SDK 2.10 rejects MEMCPY_16BIT
+for blocking memcpy), sends to layernorm_f16 kernel, reads back, unpacks
+to f16, casts to f32 for the activations dict.
+
+D MUST be even (one constraint of the u32-paired transfer).
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    weights_path = here / "weights.npz"
+    if not weights_path.exists():
+        weights_path = here.parent / "weights.npz"
+    weights = np.load(weights_path)
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    if D % 2:
+        raise ValueError(f"D={D} must be even for f16 u32-packed transfer")
+    gamma_1d = weights["gamma"].astype(np.float32).reshape(-1)
+    beta_1d  = weights["beta"].astype(np.float32).reshape(-1)
+    if gamma_1d.size != D or beta_1d.size != D:
+        raise ValueError(f"weights gamma/beta shape mismatch: D={D} got {gamma_1d.size},{beta_1d.size}")
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+
+    gamma_n = np.tile(gamma_1d, (N, 1))
+    beta_n  = np.tile(beta_1d,  (N, 1))
+
+    x_u32     = _pack_f16_pairs(x.ravel())
+    gamma_u32 = _pack_f16_pairs(gamma_n.ravel())
+    beta_u32  = _pack_f16_pairs(beta_n.ravel())
+    elems_per_pe_u32 = D // 2
+
+    runner = SdkRuntime("out")
+    sym_x     = runner.get_id("x")
+    sym_gamma = runner.get_id("gamma")
+    sym_beta  = runner.get_id("beta")
+    sym_y     = runner.get_id("y")
+    sym_tsc_s = runner.get_id("tsc_start")
+    sym_tsc_e = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sym_gamma, gamma_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_beta,  beta_u32,  0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_x,     x_u32,     0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sym_y, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sym_tsc_s, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, sym_tsc_e, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(output_path, y_f16)
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"layernorm_f16: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} min={int(elapsed.min())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_RMSNORM_RUN_LAYER = '''"""On-PE RMSNorm driver — FP16 variant. v1.51.
+
+Same shape protocol as the LayerNorm f16 driver minus the beta vector.
+Reads [N, D] f32 input, casts to f16, packs as u32 pairs, dispatches
+the rmsnorm_f16 kernel, unpacks output back to f32.
+
+D MUST be even.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    weights_path = here / "weights.npz"
+    if not weights_path.exists():
+        weights_path = here.parent / "weights.npz"
+    weights = np.load(weights_path)
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    if D % 2:
+        raise ValueError(f"D={D} must be even for f16 u32-packed transfer")
+    gamma_1d = weights["gamma"].astype(np.float32).reshape(-1)
+    if gamma_1d.size != D:
+        raise ValueError(f"weights gamma shape mismatch: D={D} got {gamma_1d.size}")
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+
+    gamma_n = np.tile(gamma_1d, (N, 1))
+
+    x_u32     = _pack_f16_pairs(x.ravel())
+    gamma_u32 = _pack_f16_pairs(gamma_n.ravel())
+    elems_per_pe_u32 = D // 2
+
+    runner = SdkRuntime("out")
+    sym_x     = runner.get_id("x")
+    sym_gamma = runner.get_id("gamma")
+    sym_y     = runner.get_id("y")
+    sym_tsc_s = runner.get_id("tsc_start")
+    sym_tsc_e = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sym_gamma, gamma_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_x,     x_u32,     0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sym_y, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sym_tsc_s, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, sym_tsc_e, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(output_path, y_f16)
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"rmsnorm_f16: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} min={int(elapsed.min())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_GATHER_RUN_LAYER_FP16 = '''"""On-PE embedding-lookup Gather driver — FP16. v1.65 Day 12-13.
+
+`data` (the embedding table [V, D] f16) is staged from weights.npz at
+session-load time. Per-call input is an [N] u32 index buffer; output is
+[N, D] f16. Bit-exact vs numpy data[indices] — the kernel is a pure
+indexed memcpy with no arithmetic.
+
+Single-PE kernel: V*D must fit ~32 KB so single PE can hold the table.
+Multi-PE row-shard variant is future work.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    weights_path = here / "weights.npz"
+    if not weights_path.exists():
+        weights_path = here.parent / "weights.npz"
+    weights = np.load(weights_path)
+    V = int(meta["V"]); D = int(meta["D"]); N = int(meta["kernel_N"])
+    if (V * D) % 2 or (N * D) % 2:
+        raise ValueError(f"V*D and N*D must be even for f16 u32-packed transfer")
+    data_f16 = weights["data"].astype(np.float16).reshape(V, D)
+    indices  = np.load(input_path).astype(np.uint32).ravel()
+    if indices.size != N:
+        # Pad or truncate to N — the kernel is pinned to N at compile time.
+        if indices.size < N:
+            pad = np.zeros(N - indices.size, dtype=np.uint32)
+            indices = np.concatenate([indices, pad])
+        else:
+            indices = indices[:N]
+
+    data_u32 = _pack_f16_pairs(data_f16.ravel())
+    elems_data_u32 = (V * D) // 2
+    elems_y_u32    = (N * D) // 2
+
+    runner = SdkRuntime("out")
+    sym_data = runner.get_id("data")
+    sym_idx  = runner.get_id("indices")
+    sym_y    = runner.get_id("y")
+    sym_ts   = runner.get_id("tsc_start")
+    sym_te   = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+    runner.memcpy_h2d(sym_data, data_u32, 0, 0, 1, 1, elems_data_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_idx, indices, 0, 0, 1, 1, N, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(elems_y_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sym_y, 0, 0, 1, 1, elems_y_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((1, 2), dtype=np.uint32)
+    tsc_e = np.zeros((1, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sym_ts, 0, 0, 1, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, sym_te, 0, 0, 1, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+    y_f16 = y_u32.view(np.float16).reshape(N, D)
+    np.save(output_path, y_f16.astype(np.float32))
+    def _u48(row):
+        w = row.view(np.uint16)
+        return int(w[0]) + (int(w[1]) << 16) + (int(w[2]) << 32)
+    elapsed = _u48(tsc_e[0]) - _u48(tsc_s[0])
+    np.savez(output_path.with_suffix(".tsc.npz"),
+             tsc_start=np.array([_u48(tsc_s[0])], dtype=np.int64),
+             tsc_end=np.array([_u48(tsc_e[0])], dtype=np.int64),
+             elapsed=np.array([elapsed], dtype=np.int64))
+    print(f"gather_f16: V={V} D={D} N={N}  cycles={elapsed}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_LN_ADD_RUN_LAYER_FP16 = '''"""On-PE fused Add+LayerNorm driver — FP16. v1.65 Day 11.
+
+Input file is np.save'd as a [2, N, D] stack: arr[0] is x, arr[1] is
+residual. Both packed as u32 pairs and pushed to the device alongside
+the per-step gamma/beta (loaded from weights.npz once per process).
+D MUST be even.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    weights_path = here / "weights.npz"
+    if not weights_path.exists():
+        weights_path = here.parent / "weights.npz"
+    weights = np.load(weights_path)
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    if D % 2:
+        raise ValueError(f"D={D} must be even for f16 u32-packed transfer")
+    gamma_1d = weights["gamma"].astype(np.float32).reshape(-1)
+    beta_1d  = weights["beta"].astype(np.float32).reshape(-1)
+    if gamma_1d.size != D or beta_1d.size != D:
+        raise ValueError(f"weights gamma/beta shape mismatch: D={D} got {gamma_1d.size},{beta_1d.size}")
+
+    stack = np.load(input_path).astype(np.float32)
+    if stack.shape != (2, N, D):
+        raise ValueError(f"input shape {stack.shape} != (2, {N}, {D})")
+    x = stack[0]; residual = stack[1]
+
+    gamma_n = np.tile(gamma_1d, (N, 1))
+    beta_n  = np.tile(beta_1d,  (N, 1))
+
+    x_u32        = _pack_f16_pairs(x.ravel())
+    residual_u32 = _pack_f16_pairs(residual.ravel())
+    gamma_u32    = _pack_f16_pairs(gamma_n.ravel())
+    beta_u32     = _pack_f16_pairs(beta_n.ravel())
+    elems_per_pe_u32 = D // 2
+
+    runner = SdkRuntime("out")
+    sym_x        = runner.get_id("x")
+    sym_residual = runner.get_id("residual")
+    sym_gamma    = runner.get_id("gamma")
+    sym_beta     = runner.get_id("beta")
+    sym_y        = runner.get_id("y")
+    sym_tsc_s    = runner.get_id("tsc_start")
+    sym_tsc_e    = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    for sym, buf in (
+        (sym_gamma, gamma_u32), (sym_beta, beta_u32),
+        (sym_x, x_u32), (sym_residual, residual_u32),
+    ):
+        runner.memcpy_h2d(sym, buf, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+            order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sym_y, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sym_tsc_s, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, sym_tsc_e, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(output_path, y_f16)
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"ln_add_f16: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} min={int(elapsed.min())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_ERF_RUN_LAYER = '''"""On-PE Erf driver (v1.33).
+
+Reads a flat [N, D] f32 input (already tiled to the kernel-pinned
+shape by the orchestrator) and writes [N, D] f32 output. The
+kernel is pinned at compile time to (N, D); the caller is
+responsible for chunking larger tensors into kernel-sized tiles.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+
+    runner = SdkRuntime("out")
+    sx     = runner.get_id("x")
+    sy     = runner.get_id("y")
+    sts    = runner.get_id("tsc_start")
+    ste    = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sx, x.ravel(), 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_buf = np.zeros(N * D, dtype=np.float32)
+    runner.memcpy_d2h(y_buf, sy, 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    np.save(output_path, y_buf.reshape(N, D))
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"erf: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_ERF_RUN_LAYER_FP16 = '''"""On-PE Erf driver — FP16 I/O variant. v1.52.
+
+Mixed-precision kernel: host transfers f16 (packed as u32 pairs since
+SDK 2.10 rejects MEMCPY_16BIT for blocking memcpy), kernel internally
+upcasts to f32 for the polynomial body, casts back to f16 before
+returning. D MUST be even.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    if D % 2:
+        raise ValueError(f"D={D} must be even for f16 u32-packed transfer")
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+    x_u32 = _pack_f16_pairs(x.ravel())
+    elems_per_pe_u32 = D // 2
+
+    runner = SdkRuntime("out")
+    sx  = runner.get_id("x")
+    sy  = runner.get_id("y")
+    sts = runner.get_id("tsc_start")
+    ste = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sx, x_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sy, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(output_path, y_f16)
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"erf_f16: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_FUSED_ATTN_RUN_LAYER = '''"""On-PE fused-attention driver (v1.43).
+
+Reads three activations: Q [N_q, d_k], K [N_k, d_k], V [N_k, d_v].
+Writes y [N_q, d_v]. Internally pre-transposes K -> K_t [d_k, N_k]
+to match the kernel's row-major contiguous expectation, then memcpys
+Q per-PE, K_t and V rowbcast'd, launches main, reads y.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def run_layer(q_path: Path, k_path: Path, v_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N_q = int(meta["kernel_N_q"]); N_k = int(meta["N_k"])
+    d_k = int(meta["d_k"]);        d_v = int(meta["d_v"])
+
+    Q = np.load(q_path).astype(np.float32)
+    K = np.load(k_path).astype(np.float32)
+    V = np.load(v_path).astype(np.float32)
+    if Q.shape != (N_q, d_k):
+        raise ValueError(f"Q shape {Q.shape} != ({N_q}, {d_k})")
+    if K.shape != (N_k, d_k):
+        raise ValueError(f"K shape {K.shape} != ({N_k}, {d_k})")
+    if V.shape != (N_k, d_v):
+        raise ValueError(f"V shape {V.shape} != ({N_k}, {d_v})")
+
+    K_t = K.T.copy()  # [d_k, N_k] row-major
+
+    runner = SdkRuntime("out")
+    sQ = runner.get_id("Q"); sKt = runner.get_id("K_t"); sV = runner.get_id("V"); sY = runner.get_id("y")
+    sts = runner.get_id("tsc_start"); ste = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+    runner.memcpy_h2d(sQ, Q.ravel(), 0, 0, N_q, 1, d_k, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d_rowbcast(sKt, K_t.ravel(), 0, 0, N_q, 1, d_k * N_k, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d_rowbcast(sV, V.ravel(), 0, 0, N_q, 1, N_k * d_v, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_buf = np.zeros(N_q * d_v, dtype=np.float32)
+    runner.memcpy_d2h(y_buf, sY, 0, 0, N_q, 1, d_v, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N_q, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N_q, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N_q, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N_q, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+    np.save(output_path, y_buf.reshape(N_q, d_v))
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N_q)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N_q)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"fused_attn: N_q={N_q} N_k={N_k} d_k={d_k} d_v={d_v}  per-PE cycles: max={int(elapsed.max())}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--q", type=Path, required=True)
+    p.add_argument("--k", type=Path, required=True)
+    p.add_argument("--v", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.q, args.k, args.v, args.output)
+'''
+
+
+_FUSED_ATTN_RUN_LAYER_FP16 = '''"""On-PE fused-attention driver — FP16 I/O variant. v1.53.
+
+Reads three activations (Q, K, V) as f32 from the orchestrator, casts
+to f16, packs as u32 pairs (SDK 2.10 rejects MEMCPY_16BIT for blocking
+memcpy), sends to the mixed-precision kernel, reads y back as u32,
+unpacks to f16, casts to f32 for the activations dict.
+
+Per-buffer length-in-f16 must be even:
+  - Q     length is N_q * d_k        per-PE = d_k
+  - K_t   length is d_k * N_k        per-PE = d_k * N_k (rowbcast)
+  - V     length is N_k * d_v        per-PE = N_k * d_v (rowbcast)
+  - y     length is N_q * d_v        per-PE = d_v
+At least one of d_k, N_k, d_v must be even — typical attention shapes
+(d_k = d_v = 64, N_k = 64) all even.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(q_path: Path, k_path: Path, v_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N_q = int(meta["kernel_N_q"]); N_k = int(meta["N_k"])
+    d_k = int(meta["d_k"]);        d_v = int(meta["d_v"])
+
+    Q = np.load(q_path).astype(np.float32)
+    K = np.load(k_path).astype(np.float32)
+    V = np.load(v_path).astype(np.float32)
+    if Q.shape != (N_q, d_k):
+        raise ValueError(f"Q shape {Q.shape} != ({N_q}, {d_k})")
+    if K.shape != (N_k, d_k):
+        raise ValueError(f"K shape {K.shape} != ({N_k}, {d_k})")
+    if V.shape != (N_k, d_v):
+        raise ValueError(f"V shape {V.shape} != ({N_k}, {d_v})")
+
+    K_t = K.T.copy()  # [d_k, N_k] row-major
+
+    # Per-PE element counts in f16; halved to u32 words for transfer.
+    Q_per_pe_f16  = d_k
+    Kt_per_pe_f16 = d_k * N_k
+    V_per_pe_f16  = N_k * d_v
+    y_per_pe_f16  = d_v
+    for n, count in (("Q", Q_per_pe_f16), ("K_t", Kt_per_pe_f16),
+                     ("V", V_per_pe_f16), ("y", y_per_pe_f16)):
+        if count % 2:
+            raise ValueError(f"{n} per-PE element count {count} must be even for f16 u32-packed transfer")
+
+    Q_u32   = _pack_f16_pairs(Q.ravel())
+    Kt_u32  = _pack_f16_pairs(K_t.ravel())
+    V_u32   = _pack_f16_pairs(V.ravel())
+
+    runner = SdkRuntime("out")
+    sQ = runner.get_id("Q"); sKt = runner.get_id("K_t"); sV = runner.get_id("V"); sY = runner.get_id("y")
+    sts = runner.get_id("tsc_start"); ste = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+    runner.memcpy_h2d(sQ, Q_u32, 0, 0, N_q, 1, Q_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d_rowbcast(sKt, Kt_u32, 0, 0, N_q, 1, Kt_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d_rowbcast(sV, V_u32, 0, 0, N_q, 1, V_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N_q * y_per_pe_f16 // 2, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sY, 0, 0, N_q, 1, y_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N_q, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N_q, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N_q, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N_q, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N_q, d_v)
+    np.save(output_path, y_f16)
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N_q)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N_q)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"fused_attn_f16: N_q={N_q} N_k={N_k} d_k={d_k} d_v={d_v}  per-PE cycles: max={int(elapsed.max())}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--q", type=Path, required=True)
+    p.add_argument("--k", type=Path, required=True)
+    p.add_argument("--v", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.q, args.k, args.v, args.output)
+'''
+
+
+def _emit_fused_attn_kernel(kernel_dir: Path, N_q: int, N_k: int, d_k: int, d_v: int,
+                             dtype: str = "fp32") -> None:
+    """Emit the on-PE fused-attention CSL build for an (N_q, N_k, d_k, d_v) tile.
+
+    Inputs at runtime: Q [N_q, d_k], K [N_k, d_k], V [N_k, d_v].
+    Output: y [N_q, d_v]. Both K and V are rowbcast'd (every PE has
+    full K and V); each PE handles one Q row. Internally the kernel
+    folds Q@K^T scaling by 1/sqrt(d_k), softmax, and p@V into one
+    launch — see onnx2csl/kernels/fused_attention.csl.
+
+    v1.53 mixed precision: under dtype="fp16" the kernel files swap to
+    fused_attention_f16.csl / fused_attention_f16_layout.csl. Q/K/V/y
+    go f16 at the host boundary (halves transfer + halves SRAM
+    footprint, doubling Q@K^T headroom). The Q@K^T and p@V matmul
+    phases run in full f16 (4 fmach/cycle vs 2 fmacs/cycle). The
+    softmax body stays f32 — exp coefficients a8/a9 are subnormal
+    in f16. fp16 requires d_k, N_k, d_v all to satisfy
+    (per-PE element count % 2 == 0) for the u32-paired transfer.
+    """
+    import math, struct
+    # Per-PE storage. Under fp16 the activation buffers (Q, K_t, V, y,
+    # scores_f16) go f16 (2 B/elem); the softmax-body working buffers
+    # (scores_f32, acc) and the 11 polynomial coefficient broadcast
+    # vectors stay f32 (4 B/elem) regardless of dtype.
+    if dtype == "fp16":
+        f16_elems = d_k + d_k * N_k + N_k * d_v + d_v + N_k  # Q,K_t,V,y,scores_f16
+        f32_elems = N_k + N_k + 11 * N_k                       # scores_f32, acc, 11 coeffs
+        storage_kb = (f16_elems * 2 + f32_elems * 4) / 1024.0
+    else:
+        # f32 baseline: every buffer is f32. v1.42 formula included a
+        # bit of pad — this matches the v1.42 emitter byte-for-byte.
+        storage_kb = (d_k + d_k * N_k + N_k * d_v + 4 * N_k + d_v + 11 * N_k) * 4 / 1024.0
+    if storage_kb > 47.5:
+        elem_bytes = 2 if dtype == "fp16" else 4
+        raise ValueError(
+            f"fused-attention-on-pe kernel storage {storage_kb:.1f} KB > 48 KB SRAM at "
+            f"(N_k={N_k} d_k={d_k} d_v={d_v} dtype={dtype}). K_t + V alone = "
+            f"{(d_k * N_k + N_k * d_v) * elem_bytes / 1024.0:.1f} KB. "
+            f"Reduce N_k / d_k / d_v, or shard V across PEs (v1.44+)."
+        )
+    if dtype == "fp16":
+        for name, count in (("d_k", d_k), ("d_k*N_k", d_k * N_k),
+                            ("N_k*d_v", N_k * d_v), ("d_v", d_v)):
+            if count % 2:
+                raise ValueError(
+                    f"fused-attention-on-pe under --dtype fp16 requires per-PE element "
+                    f"counts to be even ({name}={count} is odd). f16 transfers are "
+                    f"u32-paired."
+                )
+    # Read exp poly coefficients (reuse the v1.34 fit).
+    bits = _exp_coeff_bits()
+    inv_sqrt_dk_bits = int(struct.unpack("I", struct.pack("f", 1.0 / math.sqrt(float(d_k))))[0])
+    if dtype == "fp16":
+        _copy_kernel("fused_attention_f16_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("fused_attention_f16.csl",        kernel_dir / "pe_program.csl")
+    else:
+        _copy_kernel("fused_attention_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("fused_attention.csl",        kernel_dir / "pe_program.csl")
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "FusedAttention",
+                    "kernel_N_q": int(N_q),
+                    "N_k": int(N_k), "d_k": int(d_k), "d_v": int(d_v),
+                    "coefficient_bits_u32": bits,
+                    "inv_sqrt_dk_bits": inv_sqrt_dk_bits,
+                    "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N_q + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE fused attention compile (dtype={dtype}).
+#   1xN_q strip, one PE per query row.
+#   N_q={N_q}, N_k={N_k}, d_k={d_k}, d_v={d_v}
+#   y = softmax(Q @ K^T / sqrt(d_k)) @ V   in one launch
+set -eu
+
+cslc layout.csl \\
+    --params=N_q:{N_q},N_k:{N_k},d_k:{d_k},d_v:{d_v},a0_bits:{bits['a0']},a1_bits:{bits['a1']},a2_bits:{bits['a2']},a3_bits:{bits['a3']},a4_bits:{bits['a4']},a5_bits:{bits['a5']},a6_bits:{bits['a6']},a7_bits:{bits['a7']},a8_bits:{bits['a8']},a9_bits:{bits['a9']},negK_bits:{bits['negK']},inv_sqrt_dk_bits:{inv_sqrt_dk_bits} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    template = _FUSED_ATTN_RUN_LAYER_FP16 if dtype == "fp16" else _FUSED_ATTN_RUN_LAYER
+    (kernel_dir / "run_layer.py").write_text(template, encoding="utf-8")
+
+
+_MATMUL_RUN_LAYER = '''"""On-PE MatMul driver (v1.40).
+
+Reads two activations: A [N, K] and B [K, M]. Writes C [N, M].
+Both inputs come in via separate --a / --b paths; this differs
+from the single-input run_layer.py used by Erf/Softmax/etc
+because MatMul has 2 dynamic operands (no static weights).
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def run_layer(a_path: Path, b_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N = int(meta["kernel_N"]); K = int(meta["K"]); M = int(meta["M"])
+
+    A = np.load(a_path).astype(np.float32)
+    B = np.load(b_path).astype(np.float32)
+    if A.shape != (N, K):
+        raise ValueError(f"A shape {A.shape} != ({N}, {K})")
+    if B.shape != (K, M):
+        raise ValueError(f"B shape {B.shape} != ({K}, {M})")
+
+    runner = SdkRuntime("out")
+    sA = runner.get_id("A"); sB = runner.get_id("B"); sC = runner.get_id("C")
+    sts = runner.get_id("tsc_start"); ste = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    # A: per-PE (one row each)
+    runner.memcpy_h2d(sA, A.ravel(), 0, 0, N, 1, K, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    # B: rowbcast — every PE gets the full K*M matrix
+    runner.memcpy_h2d_rowbcast(sB, B.ravel(), 0, 0, N, 1, K * M, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    C_buf = np.zeros(N * M, dtype=np.float32)
+    runner.memcpy_d2h(C_buf, sC, 0, 0, N, 1, M, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    np.save(output_path, C_buf.reshape(N, M))
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"matmul: N={N} K={K} M={M}  per-PE cycles: max={int(elapsed.max())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--a", type=Path, required=True)
+    p.add_argument("--b", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.a, args.b, args.output)
+'''
+
+
+_SUMMA_RUN_LAYER = '''"""On-PE SUMMA Gemm driver (v1.60 Day 5).
+
+Reads two activations: A [M, K] and B [K, N]. Writes C [M, N].
+Distributes across a P x P PE grid via the SDK collectives_2d
+library (row + col broadcasts, P-step compute loop).
+
+Same 2-input protocol as the v1.40 _MATMUL_RUN_LAYER, but the
+host data layout is the SUMMA "cliff distribution": each PE owns
+a column-major tile of shape (Mt, Kt) for A and (Kt, Nt) for B.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(a_path: Path, b_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    P  = int(meta["P"])
+    Mt = int(meta["Mt"]); Kt = int(meta["Kt"]); Nt = int(meta["Nt"])
+    M, K, N = Mt * P, Kt * P, Nt * P
+    is_fp16 = meta.get("dtype") == "fp16"
+
+    A = np.load(a_path).astype(np.float32)
+    B = np.load(b_path).astype(np.float32)
+    if A.shape != (M, K):
+        raise ValueError(f"A shape {A.shape} != ({M}, {K})")
+    if B.shape != (K, N):
+        raise ValueError(f"B shape {B.shape} != ({K}, {N})")
+
+    # Cliff distribution: reshape -> transpose -> reshape so each PE
+    # gets a column-major Mt x Kt tile of A and Kt x Nt tile of B.
+    A1 = A.reshape(P, Mt, P, Kt).transpose(0, 2, 3, 1).reshape(P, P, Mt * Kt)
+    B1 = B.reshape(P, Kt, P, Nt).transpose(0, 2, 3, 1).reshape(P, P, Kt * Nt)
+
+    runner = SdkRuntime("out")
+    sA = runner.get_id("A"); sB = runner.get_id("B"); sC = runner.get_id("C")
+    sts = runner.get_id("tsc_start"); ste = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    if is_fp16:
+        if (Mt * Kt) % 2 or (Kt * Nt) % 2 or (Mt * Nt) % 2:
+            raise ValueError(
+                f"f16 SUMMA requires Mt*Kt, Kt*Nt, Mt*Nt all even "
+                f"(Mt={Mt} Kt={Kt} Nt={Nt})"
+            )
+        A_packed = _pack_f16_pairs(A1.ravel())
+        B_packed = _pack_f16_pairs(B1.ravel())
+        runner.memcpy_h2d(sA, A_packed, 0, 0, P, P, (Mt * Kt) // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(sB, B_packed, 0, 0, P, P, (Kt * Nt) // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        C_u32 = np.zeros(P * P * (Mt * Nt) // 2, dtype=np.uint32)
+        runner.memcpy_d2h(C_u32, sC, 0, 0, P, P, (Mt * Nt) // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        C_f16 = C_u32.view(np.float16).astype(np.float32)
+        C3 = C_f16.reshape((P, P, Nt, Mt))
+    else:
+        runner.memcpy_h2d(sA, A1.ravel(), 0, 0, P, P, Mt * Kt, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(sB, B1.ravel(), 0, 0, P, P, Kt * Nt, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        C3_u32 = np.zeros(P * P * Mt * Nt, dtype=np.uint32)
+        runner.memcpy_d2h(C3_u32, sC, 0, 0, P, P, Mt * Nt, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        C3 = C3_u32.reshape((P, P, Nt, Mt))
+
+    tsc_s = np.zeros((P * P, 2), dtype=np.uint32)
+    tsc_e = np.zeros((P * P, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, P, P, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, P, P, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    if is_fp16:
+        C = C3.transpose(0, 3, 1, 2).reshape(M, N)
+    else:
+        C = C3.view(np.float32).transpose(0, 3, 1, 2).reshape(M, N)
+    np.save(output_path, C.astype(np.float32))
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(P * P)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(P * P)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"summa{'_f16' if is_fp16 else ''}: P={P} Mt={Mt} Kt={Kt} Nt={Nt} (M={M},K={K},N={N})  per-PE cycles: max={int(elapsed.max())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--a", type=Path, required=True)
+    p.add_argument("--b", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.a, args.b, args.output)
+'''
+
+
+def _emit_summa_gemm_kernel(kernel_dir: Path, P: int, Mt: int, Kt: int, Nt: int,
+                              dtype: str = "fp16") -> None:
+    """Emit the on-PE SUMMA Gemm CSL build for a (P, Mt, Kt, Nt) grid. v1.60.
+
+    SUMMA distributes the matmul A [M, K] @ B [K, N] = C [M, N] across
+    a P x P grid where M=Mt*P, K=Kt*P, N=Nt*P. Per-PE owns Mt x Kt of A
+    and Kt x Nt of B (column-major); P broadcast rounds + local fmacs.
+
+    v1.60 ships SQUARE grids only. Non-square (P_row != P_col) is v1.61 —
+    needed for DistilBERT-shaped Gemms (768 x 3072 isn't a perfect square).
+
+    fp16 (default) requires Mt*Kt, Kt*Nt, Mt*Nt all even for the
+    u32-paired memcpy. fp32 doesn't fit at meaningful sizes (80 KB/PE
+    at Mt=Kt=Nt=64 vs 48 KB cap) but is supported for small-test
+    baselines.
+    """
+    if dtype == "fp16":
+        for name, count in (("Mt*Kt", Mt * Kt), ("Kt*Nt", Kt * Nt), ("Mt*Nt", Mt * Nt)):
+            if count % 2:
+                raise ValueError(
+                    f"summa-on-pe under fp16 requires {name}={count} to be even "
+                    f"(u32-paired f16 transfer)."
+                )
+
+    # Storage budget (matches summa_gemm_f16.csl header).
+    elem_bytes = 2 if dtype == "fp16" else 4
+    f16_elems = Mt * Kt + Mt * Kt + Kt * Nt + Kt * Nt + Mt * Nt  # A,A_buf,B,B_buf,C
+    storage_kb = f16_elems * elem_bytes / 1024.0
+    if storage_kb > 47.5:
+        raise ValueError(
+            f"summa-on-pe kernel storage {storage_kb:.1f} KB > 48 KB SRAM at "
+            f"(P={P} Mt={Mt} Kt={Kt} Nt={Nt} dtype={dtype}). Halve Mt/Kt/Nt "
+            f"or increase P (per-PE shrinks, total grid grows)."
+        )
+
+    if dtype == "fp16":
+        _copy_kernel("summa_gemm_f16_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("summa_gemm_f16.csl",        kernel_dir / "pe_program.csl")
+    else:
+        _copy_kernel("summa_gemm_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("summa_gemm.csl",        kernel_dir / "pe_program.csl")
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "SummaGemm",
+                    "P": int(P), "Mt": int(Mt), "Kt": int(Kt), "Nt": int(Nt),
+                    "M": int(Mt * P), "K": int(Kt * P), "N": int(Nt * P),
+                    "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = P + 7
+    fabric_h = P + 2
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: SUMMA Gemm on a P x P PE grid (dtype={dtype}).
+#   P={P}, Mt={Mt}, Kt={Kt}, Nt={Nt}
+#   Full matrix: M=K=N={Mt*P} (square, v1.60 limitation; v1.61 = rectangular grids)
+set -eu
+
+cslc layout.csl \\
+    --params=P:{P},Mt:{Mt},Kt:{Kt},Nt:{Nt} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},{fabric_h} --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (kernel_dir / "run_layer.py").write_text(_SUMMA_RUN_LAYER, encoding="utf-8")
+
+
+_FUSED_MLP_WIDTHS = [2, 4, 8, 16, 32, 64, 128]
+
+
+# v1.65 Day 16: 2D-grid fused MLP for DistilBERT-scale FFN.
+# 1D-row-shard (mlp_block_multi_f16.csl) has a per-PE memory floor of
+# y1_full[INTER]=6KB at INTER=3072 that no width can avoid; the 2D
+# variant shards both M and K axes via collectives_2d so per-PE storage
+# scales as 1/(P_row*P_col).
+#
+# Grids enumerated in ROW × COL order. (1, N) reduces to 1D-row-shard
+# but uses the 2D code path — skip those, the 1D kernel handles them
+# more efficiently.
+_FUSED_MLP_2D_GRIDS = [
+    (4, 4),   (4, 8),   (8, 4),   (8, 8),
+    (8, 16),  (16, 8),  (16, 16),
+    (16, 32), (32, 16), (32, 32),
+    (32, 48), (48, 32), (32, 64), (64, 32),
+]
+
+# Per-PE budget: 48 KB SRAM minus ~8 KB for code+tsc+DSDs+collectives state.
+_FUSED_MLP_2D_BUDGET_BYTES = 40 * 1024
+
+
+def _fused_mlp_2d_per_pe_bytes(B: int, H_per_pe: int, I_per_pe: int) -> int:
+    """Per-PE data storage for the 2D-grid fused MLP kernel:
+      W1 + W2:      2 * 2 * H_per_pe * I_per_pe
+      b1 + b2:      2 * (H_per_pe + I_per_pe)
+      x:            2 * B * H_per_pe
+      z1 + z2:      2 * B * (H_per_pe + I_per_pe)  (post-broadcast f16)
+      f32 partials: 4 * 2 * B * H_per_pe + 4 * 2 * B * I_per_pe
+                    (partial + reduced for each of Gemm1 and Gemm2)
+    """
+    return (
+        4 * H_per_pe * I_per_pe
+        + 2 * (H_per_pe + I_per_pe)
+        + 2 * B * H_per_pe                  # x
+        + 2 * B * (H_per_pe + I_per_pe)     # z1 + z2 f16
+        + 8 * B * (H_per_pe + I_per_pe)     # f32 partial + reduced for each
+    )
+
+
+def _pick_grid_fused_mlp_2d(in_dim: int, inter_dim: int, out_dim: int,
+                              B: int) -> "tuple[int, int] | None":
+    """v1.65 Day 16: pick the smallest 2D grid (P_row, P_col) that fits
+    per-PE budget. Returns None if no grid fits.
+
+    Constraints:
+      - in_dim % P_row == 0 and out_dim % P_row == 0  (since fused MLP
+        has out_dim shard on the same axis as the input embed dim)
+      - inter_dim % P_col == 0
+      - H_per_pe = in_dim / P_row must be even (u32-paired f16 transfer)
+      - I_per_pe = inter_dim / P_col must be even
+      - Per-PE data <= _FUSED_MLP_2D_BUDGET_BYTES
+
+    Note: this kernel assumes in_dim == out_dim (round-trip FFN block —
+    the standard transformer pattern). Asymmetric in/out is future work.
+    """
+    if in_dim != out_dim:
+        return None
+    for P_row, P_col in _FUSED_MLP_2D_GRIDS:
+        if in_dim % P_row or inter_dim % P_col:
+            continue
+        H_per_pe = in_dim // P_row
+        I_per_pe = inter_dim // P_col
+        if H_per_pe % 2 or I_per_pe % 2:
+            continue
+        per_pe = _fused_mlp_2d_per_pe_bytes(B, H_per_pe, I_per_pe)
+        if per_pe <= _FUSED_MLP_2D_BUDGET_BYTES:
+            return (P_row, P_col)
+    return None
+
+
+def _emit_fused_mlp_2d_layer(layer_dir: Path, layer: "FusedMlpLayer",
+                              B: int, dtype: str = "fp16") -> None:
+    """v1.65 Day 16: emit a 2D-grid fused MLP build dir.
+
+    Per-PE shard:
+      W1[H_per_pe, I_per_pe] row-major (tile of W1[H, I])
+      W2[I_per_pe, H_per_pe] row-major (tile of W2[I, H])
+      b1[I_per_pe]   column-shared
+      b2[H_per_pe]   row-shared
+    The pool _load (Day 16-6) shards the weights and stages them per-PE
+    via memcpy_h2d with row/col strides. Until then, run via the
+    experiments/mlp_block_2d_smoke/ harness.
+    """
+    if dtype != "fp16":
+        raise ValueError("fused-mlp-2d-on-pe is fp16 only")
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    in_dim    = int(layer.in_dim)
+    inter_dim = int(layer.inter_dim)
+    out_dim   = int(layer.out_dim)
+    grid = _pick_grid_fused_mlp_2d(in_dim, inter_dim, out_dim, B)
+    if grid is None:
+        raise OverflowError(
+            f"fused-mlp-2d doesn't fit at any grid for "
+            f"in_dim={in_dim} inter_dim={inter_dim} out_dim={out_dim} B={B}. "
+            f"Try smaller B, or wait for the all-reduce variant that drops "
+            f"the reduce+broadcast pair."
+        )
+    P_row, P_col = grid
+    H_per_pe = in_dim    // P_row
+    I_per_pe = inter_dim // P_col
+
+    # v1.65 Day 18 #1c Phase 3: pick kernel files based on activation.
+    # ReLU path uses mlp_block_2d_f16.csl (Day 16); GELU path uses
+    # mlp_block_2d_f16_gelu.csl which inlines a degree-7 polynomial
+    # between the two Gemms (Phase 2).
+    activation = getattr(layer, "activation", "relu")
+    if activation == "gelu":
+        _copy_kernel("mlp_block_2d_f16_gelu_layout.csl", layer_dir / "layout.csl")
+        _copy_kernel("mlp_block_2d_f16_gelu.csl",        layer_dir / "pe_program.csl")
+    else:
+        _copy_kernel("mlp_block_2d_f16_layout.csl", layer_dir / "layout.csl")
+        _copy_kernel("mlp_block_2d_f16.csl",        layer_dir / "pe_program.csl")
+    np.savez(layer_dir / "weights.npz",
+             W1=layer.W1.astype(np.float32),
+             b1=layer.b1.astype(np.float32),
+             W2=layer.W2.astype(np.float32),
+             b2=layer.b2.astype(np.float32))
+
+    meta = {
+        "op": "FusedMlp",
+        "kernel_kind": "fused_mlp_2d",
+        "activation": activation,
+        "in_dim":    in_dim,
+        "inter_dim": inter_dim,
+        "out_dim":   out_dim,
+        "B":         int(B),
+        "P_row":     int(P_row),
+        "P_col":     int(P_col),
+        "H_per_pe":  int(H_per_pe),
+        "I_per_pe":  int(I_per_pe),
+        "dtype":     dtype,
+        "name":      layer.name,
+    }
+    (layer_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    fabric_w = P_col + 7
+    fabric_h = P_row + 2
+    coeff_args = ""
+    if activation == "gelu":
+        # Pass GELU polynomial coefficients (same as gelu_f16.csl Day 10).
+        bits = _gelu_coeff_bits()
+        coeff_args = "," + ",".join(f"{k}_bits:{v}" for k, v in bits.items())
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# v1.65 Day 16: 2D-grid fused MLP block. activation={activation}\n"
+        f"#   in=out_dim={in_dim}, inter_dim={inter_dim}, B={B}\n"
+        f"#   grid {P_row}x{P_col}, H_per_pe={H_per_pe} I_per_pe={I_per_pe}\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=HIDDEN:{in_dim},INTER:{inter_dim},"
+        f"H_per_pe:{H_per_pe},I_per_pe:{I_per_pe},"
+        f"B:{B},P_row:{P_row},P_col:{P_col}{coeff_args} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},{fabric_h} --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(
+        "# v1.65 Day 16: pool _load/_run lands in Day 16-6. Until then, "
+        "drive via experiments/mlp_block_2d_smoke/run_smoke.py.\n",
+        encoding="utf-8",
+    )
+
+
+def _pick_width_fused_mlp(in_dim: int, inter_dim: int, out_dim: int) -> int:
+    """v1.65 Day 4: pick the smallest width that satisfies divisibility
+    and fits per-PE storage for the multi-PE fused MLP kernel.
+
+    Per-PE f16 storage:
+      W1_shard:  M_per_pe  * in_dim     (M_per_pe  = inter_dim / width)
+      b1_shard:  M_per_pe
+      W2_shard:  M2_per_pe * inter_dim  (M2_per_pe = out_dim   / width)
+      b2_shard:  M2_per_pe
+      x:         in_dim
+      y1_local:  M_per_pe
+      y1_full:   inter_dim
+      y2_local:  M2_per_pe
+
+    Constraints: M_per_pe and M2_per_pe must both be EVEN; inter_dim
+    and out_dim must be divisible by width.
+    """
+    for w in _FUSED_MLP_WIDTHS:
+        if inter_dim % w or out_dim % w:
+            continue
+        Mp  = inter_dim // w
+        M2p = out_dim   // w
+        if Mp % 2 or M2p % 2:
+            continue
+        per_pe = 2 * (
+            Mp * in_dim + Mp +
+            M2p * inter_dim + M2p +
+            in_dim + Mp + inter_dim + M2p
+        )
+        if per_pe <= _PER_PE_BUDGET_BYTES:
+            return w
+    raise OverflowError(
+        f"fused-mlp doesn't fit at any width <= {_FUSED_MLP_WIDTHS[-1]} "
+        f"for in_dim={in_dim} inter_dim={inter_dim} out_dim={out_dim}. "
+        f"DistilBERT-scale needs 2D-grid extension."
+    )
+
+
+def _emit_fused_mlp_layer(layer_dir: Path, layer: "FusedMlpLayer",
+                          dtype: str = "fp16") -> None:
+    """v1.65 Day 4: emit a per-FFN-block fused MLP build dir.
+
+    Each FusedMlpLayer (a Gemm-ReLU-Gemm fold from _detect_mlp_pattern)
+    gets its own dir with:
+      layout.csl      = mlp_block_multi_f16_layout.csl
+      pe_program.csl  = mlp_block_multi_f16.csl
+      weights.npz     = W1, b1, W2, b2 (raw shapes; pool _load shards)
+      meta.json       = kernel_kind=fused_mlp + grid/shape
+      commands.sh     = cslc params for the picked width
+    """
+    if dtype != "fp16":
+        raise ValueError("fused-mlp-on-pe is fp16 only")
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    in_dim    = int(layer.in_dim)
+    inter_dim = int(layer.inter_dim)
+    out_dim   = int(layer.out_dim)
+    width = _pick_width_fused_mlp(in_dim, inter_dim, out_dim)
+    M_per_pe  = inter_dim // width
+    M2_per_pe = out_dim   // width
+
+    _copy_kernel("mlp_block_multi_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("mlp_block_multi_f16.csl",        layer_dir / "pe_program.csl")
+    np.savez(layer_dir / "weights.npz",
+             W1=layer.W1.astype(np.float32),
+             b1=layer.b1.astype(np.float32),
+             W2=layer.W2.astype(np.float32),
+             b2=layer.b2.astype(np.float32))
+
+    meta = {
+        "op": "FusedMlp",
+        "kernel_kind": "fused_mlp",
+        "in_dim":    in_dim,
+        "inter_dim": inter_dim,
+        "out_dim":   out_dim,
+        "M_per_pe":  M_per_pe,
+        "M2_per_pe": M2_per_pe,
+        "width":     width,
+        "dtype":     dtype,
+        "name":      layer.name,
+    }
+    (layer_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    fabric_w = width + 7
+    fabric_h = 3
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# v1.65 Day 4: fused MLP block (Gemm+ReLU+Gemm one launch)\n"
+        f"#   in_dim={in_dim}, inter_dim={inter_dim}, out_dim={out_dim}\n"
+        f"#   width={width} (M_per_pe={M_per_pe}, M2_per_pe={M2_per_pe})\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=HIDDEN:{in_dim},INTER:{inter_dim},"
+        f"M_per_pe:{M_per_pe},M2_per_pe:{M2_per_pe},width:{width} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},{fabric_h} --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(
+        "# v1.65 Day 4: drive via persistent pool (--serve). Per-call "
+        "cs_python fallback ships in Day 5.\n",
+        encoding="utf-8",
+    )
+
+
+_SUMMA_RECT_RUN_LAYER = '''"""On-PE rect-SUMMA Gemm driver (v1.62 Day 5).
+
+Per-call entry point. The persistent pool's _load/_run is the fast
+path; this script handles the one-shot case where the pool isn't
+available (e.g. user invokes the layer directly, or apptainer mount
+is one-shot).
+
+Expected weights.npz: W [M_real, K_real] f32, b [M_real] f32 (both
+pre-padded to (M_summa, K_summa)).
+
+Input x.npy: activation [batch, K_real] f32 where batch = N_summa.
+Output y.npy: [batch, M_real] f32 = ReLU-less X @ W^T + b.
+
+Convention: SUMMA computes C = A @ B with A=W [M,K] (static),
+B=X^T [K,N] (per-call). C [M,N] is transposed on read-back to
+y = C^T [N, M] and then bias-added on host.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    P_row = int(meta["P_row"]); P_col = int(meta["P_col"])
+    Mt = int(meta["Mt"]); Kt = int(meta["Kt"]); Nt = int(meta["Nt"])
+    K_full = int(meta["K_full"])
+    M = int(meta["M"]); K = int(meta["K"]); N = int(meta["N"])
+    M_real = int(meta.get("M_real", M))
+    K_real = int(meta.get("K_real", K))
+
+    weights = np.load(here / "weights.npz")
+    W = weights["W"].astype(np.float32)  # [M, K] padded
+    b = weights["b"].astype(np.float32)  # [M] padded
+
+    X = np.load(input_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[0] != N or X.shape[1] != K_real:
+        raise ValueError(f"x shape {X.shape} != (N={N}, K_real={K_real})")
+    # Pad X up to K_summa if K_real < K
+    if K_real < K:
+        X_padded = np.zeros((N, K), dtype=np.float32)
+        X_padded[:, :K_real] = X
+        X = X_padded
+
+    # === Cliff distribute A=W (Option A: M on Y, K on X) ===
+    # PE(Px, Py) holds A[Py*Mt:(Py+1)*Mt, Px*Kt:(Px+1)*Kt] col-major.
+    A1 = W.reshape(P_row, Mt, P_col, Kt).transpose(0, 2, 3, 1).reshape(P_row, P_col, Mt * Kt)
+    A_packed = _pack_f16_pairs(A1.ravel())
+
+    # === Cliff distribute B=X^T (Option A: K replicated on Y, N on X) ===
+    # B = X^T is [K_full, N]. PE(Px, Py) holds B[:, Px*Nt:(Px+1)*Nt] row-major.
+    B_mat = X.T.astype(np.float32)  # [K_full, N]
+    B_per_px = B_mat.reshape(K_full, P_col, Nt).transpose(1, 0, 2).reshape(P_col, K_full * Nt)
+    B_replicated = np.broadcast_to(B_per_px[None, :, :], (P_row, P_col, K_full * Nt)).copy()
+    B_packed = _pack_f16_pairs(B_replicated.ravel())
+
+    runner = SdkRuntime("out")
+    sA = runner.get_id("A"); sB = runner.get_id("B"); sC = runner.get_id("C")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sA, A_packed, 0, 0, P_col, P_row, (Mt * Kt) // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sB, B_packed, 0, 0, P_col, P_row, (K_full * Nt) // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+
+    C_u32 = np.zeros(P_row * P_col * (Mt * Nt) // 2, dtype=np.uint32)
+    runner.memcpy_d2h(C_u32, sC, 0, 0, P_col, P_row, (Mt * Nt) // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    # Reassemble: (P_row, P_col, Nt, Mt) col-major tile -> (M, N).
+    C_f16 = C_u32.view(np.float16).astype(np.float32)
+    C3 = C_f16.reshape((P_row, P_col, Nt, Mt))
+    C  = C3.transpose(0, 3, 1, 2).reshape(M, N)  # [M, N]
+    # Bias broadcast across N=batch columns.
+    C = C + b[:, None]
+    # Transpose to y=[N, M_real]=[batch, out_dim], trim padding.
+    y = C.T[:, :M_real].astype(np.float32)
+    np.save(output_path, y)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input",  type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+def _emit_summa_rect_kernel(kernel_dir: Path, P_row: int, P_col: int,
+                              Mt: int, Kt: int, Nt: int,
+                              dtype: str = "fp16",
+                              gemm: "GemmLayer | None" = None) -> None:
+    """v1.62 Day 4: emit a rectangular-SUMMA Gemm build dir (Option A).
+
+    Distinct from _emit_summa_gemm_kernel (v1.60 square) in three ways:
+
+    1. Grid is P_col x P_row (not P x P). Layout files reflect this.
+    2. Algorithm is Option A: K shards along the WIDER axis (X = P_col).
+       B is held FULL-K per Nt-slice; no Y-broadcast needed.
+    3. Per-PE storage:
+         A + A_buf = 2 * Mt * Kt
+         B_local   = K_full * Nt    (K_full = P_col * Kt)
+         C_tile    = Mt * Nt
+       all in f16 elements * 2 bytes per elem.
+
+    fp16 only (no f32 sibling kernel exists for rect-SUMMA).
+
+    Constraints (enforced):
+      P_col >= P_row    (K shards on wider axis)
+      Mt * Kt even      (A_tile u32-paired transfer)
+      K_full * Nt even  (B_local u32-paired transfer)
+      Mt * Nt even      (C_tile u32-paired transfer)
+      Per-PE storage <= 47.5 KB
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"summa-rect-on-pe is fp16 only (no f32 sibling kernel); got dtype={dtype!r}"
+        )
+    if P_col < P_row:
+        raise ValueError(
+            f"summa-rect requires P_col >= P_row (K shards on wider axis). "
+            f"Got P_row={P_row} P_col={P_col}. Transpose the operands if needed."
+        )
+    K_full = P_col * Kt
+    for name, count in (("Mt*Kt", Mt * Kt), ("K_full*Nt", K_full * Nt),
+                        ("Mt*Nt", Mt * Nt)):
+        if count % 2:
+            raise ValueError(
+                f"summa-rect-on-pe fp16 requires {name}={count} to be even "
+                f"(u32-paired f16 transfer)."
+            )
+
+    f16_elems = 2 * Mt * Kt + K_full * Nt + Mt * Nt
+    storage_kb = f16_elems * 2 / 1024.0
+    if storage_kb > 47.5:
+        raise ValueError(
+            f"summa-rect-on-pe kernel storage {storage_kb:.1f} KB > 48 KB SRAM at "
+            f"(P_row={P_row} P_col={P_col} Mt={Mt} Kt={Kt} Nt={Nt}). "
+            f"Reduce Mt or Nt, or increase P_row to shrink Mt."
+        )
+
+    _copy_kernel("summa_gemm_f16_rect_layout.csl", kernel_dir / "layout.csl")
+    _copy_kernel("summa_gemm_f16_rect.csl",        kernel_dir / "pe_program.csl")
+
+    M = Mt * P_row
+    K = K_full
+    N = Nt * P_col
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "SummaRectGemm",
+                    "P_row": int(P_row), "P_col": int(P_col),
+                    "Mt": int(Mt), "Kt": int(Kt), "Nt": int(Nt),
+                    "K_full": int(K_full),
+                    "M": int(M), "K": int(K), "N": int(N),
+                    "dtype": dtype,
+                    "kernel_kind": "summa_rect_gemm"}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = P_col + 7
+    fabric_h = P_row + 2
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated v1.62 Day 4: rect SUMMA (Option A) Gemm.\n"
+        f"#   Grid: P_row={P_row} P_col={P_col}; per-PE Mt={Mt} Kt={Kt} Nt={Nt} K_full={K_full}\n"
+        f"#   Full matrix: M={M} K={K} N={N}, fp16\n"
+        f"#   Storage per PE: {storage_kb:.1f} KB / 47 KB\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=P_row:{P_row},P_col:{P_col},Mt:{Mt},Kt:{Kt},Nt:{Nt},K_full:{K_full} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},{fabric_h} --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    # Day 5: real per-call run_layer.py driver. The persistent pool's
+    # _load/_run pair is the fast path; this is the per-call fallback.
+    (kernel_dir / "run_layer.py").write_text(_SUMMA_RECT_RUN_LAYER, encoding="utf-8")
+
+    # Day 5 per-Gemm mode: if a GemmLayer is provided, pad+save its
+    # weights and update the meta with the gemm name. The pool _load
+    # reads weights.npz at session warmup; per-call cs_python fallback
+    # uses the run_layer.py we just wrote.
+    if gemm is not None:
+        M_real = int(gemm.out_dim)
+        K_real = int(gemm.in_dim)
+        M_summa = Mt * P_row
+        K_summa = Kt * P_col
+        if M_real > M_summa or K_real > K_summa:
+            raise ValueError(
+                f"summa-rect per-Gemm: Gemm shape ({M_real}, {K_real}) too big "
+                f"for grid (M={M_summa}, K={K_summa})"
+            )
+        W = gemm.weight.astype(np.float32)
+        if W.shape != (M_real, K_real):
+            raise ValueError(
+                f"summa-rect per-Gemm: gemm.weight shape {W.shape} != "
+                f"({M_real}, {K_real})"
+            )
+        b = gemm.bias.astype(np.float32)
+        # Pad up to (M_summa, K_summa) with zeros — extra rows/cols
+        # contribute 0 to the output and the host trims on read-back.
+        if M_real < M_summa or K_real < K_summa:
+            W_padded = np.zeros((M_summa, K_summa), dtype=np.float32)
+            W_padded[:M_real, :K_real] = W
+            b_padded = np.zeros((M_summa,), dtype=np.float32)
+            b_padded[:M_real] = b
+            W = W_padded; b = b_padded
+        np.savez(kernel_dir / "weights.npz", W=W, b=b)
+        # Update meta with per-Gemm info.
+        meta = json.loads((kernel_dir / "meta.json").read_text())
+        meta["M_real"] = M_real
+        meta["K_real"] = K_real
+        meta["gemm_name"] = gemm.name
+        (kernel_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def _emit_matmul_kernel(kernel_dir: Path, N: int, K: int, M: int, dtype: str = "fp32") -> None:
+    """Emit the on-PE dynamic MatMul CSL build for a (N, K, M) tile.
+
+    Both operands are activations (no static-weight staging). All
+    MatMul steps in the model that match the configured tile shape
+    reference this dir via manifest `layer_dir`. The runtime
+    dispatcher checks A.shape == (N, K) and B.shape == (K, M);
+    on mismatch it falls back to numpy.matmul on the host.
+
+    v1.51: under dtype="fp16" the kernel files swap to matmul_f16.csl /
+    matmul_f16_layout.csl (v1.49 kernels — measured 3.04× speedup at
+    K=64 M=128). Storage halves from 4 B/elem to 2 B/elem.
+    """
+    elem_bytes = 2 if dtype == "fp16" else 4
+    storage_kb = (K + K * M + M) * elem_bytes / 1024.0
+    if storage_kb > 47.5:
+        raise ValueError(
+            f"matmul-on-pe kernel storage {storage_kb:.1f} KB > 48 KB SRAM at "
+            f"(K={K}, M={M}, dtype={dtype}). Reduce one of K or M, or split across PEs."
+        )
+    if dtype == "fp16":
+        _copy_kernel("matmul_f16_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("matmul_f16.csl",        kernel_dir / "pe_program.csl")
+    else:
+        _copy_kernel("matmul_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("matmul.csl",        kernel_dir / "pe_program.csl")
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "MatMul", "kernel_N": int(N),
+                    "K": int(K), "M": int(M), "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE dynamic MatMul compile (v1.40).
+#   1xN strip, one PE per A row. Both A and B are activations.
+#   N={N} (rows), K={K} (inner dim), M={M} (output cols).
+set -eu
+
+cslc layout.csl \\
+    --params=N:{N},K:{K},M:{M} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (kernel_dir / "run_layer.py").write_text(_MATMUL_RUN_LAYER, encoding="utf-8")
+
+
+_SOFTMAX_RUN_LAYER = '''"""On-PE Softmax driver (v1.35).
+
+Reads a flat [N, D] f32 input (one softmax row per PE) and writes
+[N, D] f32 output where each row sums to ~1. The kernel is pinned
+at compile time to (N, D); the caller chunks larger tensors into
+kernel-shaped tiles."""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+
+    runner = SdkRuntime("out")
+    sx, sy = runner.get_id("x"), runner.get_id("y")
+    sts, ste = runner.get_id("tsc_start"), runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sx, x.ravel(), 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_buf = np.zeros(N * D, dtype=np.float32)
+    runner.memcpy_d2h(y_buf, sy, 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    np.save(output_path, y_buf.reshape(N, D))
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"softmax: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+_SOFTMAX_RUN_LAYER_FP16 = '''"""On-PE Softmax driver — FP16 I/O variant. v1.52.
+
+Mixed-precision: f16 packed-as-u32 transfer at the boundary, kernel
+internally casts to f32 for the polynomial body (coefficients span
+6+ OoM, a8/a9 are subnormal in f16 — must stay f32). D MUST be even.
+"""
+from __future__ import annotations
+import argparse, json, os
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def _pack_f16_pairs(arr):
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    if D % 2:
+        raise ValueError(f"D={D} must be even for f16 u32-packed transfer")
+
+    x = np.load(input_path).astype(np.float32)
+    if x.shape != (N, D):
+        raise ValueError(f"input shape {x.shape} != ({N}, {D})")
+    x_u32 = _pack_f16_pairs(x.ravel())
+    elems_per_pe_u32 = D // 2
+
+    runner = SdkRuntime("out")
+    sx, sy = runner.get_id("x"), runner.get_id("y")
+    sts, ste = runner.get_id("tsc_start"), runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    runner.memcpy_h2d(sx, x_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, sy, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, sts, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, ste, 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.stop()
+
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(output_path, y_f16)
+    def _u48(row):
+        words = row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"softmax_f16: N={N} D={D}  per-PE cycles: max={int(elapsed.max())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+def _exp_coeff_bits() -> dict:
+    """Read coefficient u32 bit patterns for the v1.34 polynomial Softmax.
+
+    Falls back to fitting on the fly if the cached JSON is missing.
+    Also returns the negK_bits entry (clamp floor for masked positions).
+    """
+    import struct
+    repo_root = Path(__file__).resolve().parent.parent
+    cache = repo_root / "benchmarks" / "exp_poly_coeffs.json"
+    if cache.exists():
+        d = json.loads(cache.read_text())
+        out = dict(d["coefficient_bits_u32"])  # a0..a9
+        K = float(d.get("K", 8.0))
+        out["negK"] = int(struct.unpack("I", struct.pack("f", -K))[0])
+        return out
+    # On-the-fly fit if the user hasn't run benchmarks/fit_exp_poly.py.
+    K = 8.0; deg = 9
+    xs = np.linspace(-K, 0.0, 8192).astype(np.float64)
+    ys = np.exp(xs)
+    A = np.stack([xs**p for p in range(deg + 1)], axis=1)
+    coeffs, *_ = np.linalg.lstsq(A, ys, rcond=None)
+    coeffs = coeffs.astype(np.float32)
+    def _bits(f): return int(struct.unpack("I", struct.pack("f", float(f)))[0])
+    out = {f"a{i}": _bits(coeffs[i]) for i in range(deg + 1)}
+    out["negK"] = _bits(-K)
+    return out
+
+
+def _emit_softmax_kernel(kernel_dir: Path, N: int, D: int, dtype: str = "fp32") -> None:
+    """Emit the on-PE polynomial-Softmax CSL build for a (N, D) tile.
+
+    Single shared kernel dir per (N, D); all Softmax steps in the model
+    that match the configured tile shape reference this dir via manifest
+    `layer_dir`. The runtime dispatcher chunks each Softmax activation
+    into [N, D] tiles along the row axis (the last axis becomes D).
+
+    v1.52 mixed precision: under dtype="fp16" the kernel files swap to
+    softmax_f16.csl / softmax_f16_layout.csl. The 11 polynomial coefficient
+    broadcast vectors stay f32 (a8/a9 are subnormal in f16 and would flush)
+    — only the input/output buffers go f16. Internal compute stays f32 so
+    the kernel cycle count is unchanged from v1.34; the win is bandwidth
+    and pipeline cleanliness when upstream/downstream layers are f16.
+
+    fp16 requires D % 2 == 0 (u32-paired transfer).
+    """
+    if D > 768:
+        raise ValueError(
+            f"softmax-on-pe kernel storage exceeds 48KB/PE at D={D} "
+            f"(max supported D = 768). Consider --softmax-shape with "
+            f"smaller D or skip --softmax-on-pe for this model."
+        )
+    if dtype == "fp16" and D % 2:
+        raise ValueError(
+            f"softmax-on-pe under --dtype fp16 requires D % 2 == 0 (got D={D}); "
+            f"f16 transfers are u32-paired and the buffer length must be even."
+        )
+    bits = _exp_coeff_bits()
+    if dtype == "fp16":
+        _copy_kernel("softmax_f16_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("softmax_f16.csl",        kernel_dir / "pe_program.csl")
+    else:
+        _copy_kernel("softmax_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("softmax.csl",        kernel_dir / "pe_program.csl")
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "Softmax", "kernel_N": int(N), "D": int(D),
+                    "coefficient_bits_u32": bits, "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE polynomial Softmax compile (dtype={dtype}).
+#   1xN strip, one PE per row. N={N}, D={D}.
+#   y = poly_exp(clamp(x - max(x), -K, 0)) / sum(...)   K=8 (fixed in fit)
+set -eu
+
+cslc layout.csl \\
+    --params=N:{N},D:{D},a0_bits:{bits['a0']},a1_bits:{bits['a1']},a2_bits:{bits['a2']},a3_bits:{bits['a3']},a4_bits:{bits['a4']},a5_bits:{bits['a5']},a6_bits:{bits['a6']},a7_bits:{bits['a7']},a8_bits:{bits['a8']},a9_bits:{bits['a9']},negK_bits:{bits['negK']} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    template = _SOFTMAX_RUN_LAYER_FP16 if dtype == "fp16" else _SOFTMAX_RUN_LAYER
+    (kernel_dir / "run_layer.py").write_text(template, encoding="utf-8")
+
+
+def _erf_coeff_bits() -> dict:
+    """Read coefficient u32 bit patterns for the v1.31/v1.32 polynomial Erf.
+
+    Falls back to fitting on the fly if the cached JSON is missing.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    cache = repo_root / "benchmarks" / "erf_poly_coeffs.json"
+    if cache.exists():
+        return json.loads(cache.read_text())["coefficient_bits_u32"]
+    # On-the-fly fit if the user hasn't run benchmarks/fit_erf_poly.py.
+    import struct
+    from scipy.special import erf as _erf  # type: ignore
+    a, b, M = -3.5, 3.5, 4096
+    xs = np.linspace(a, b, M).astype(np.float64)
+    ys = _erf(xs)
+    powers = [1, 3, 5, 7, 9, 11]
+    A = np.stack([xs**p for p in powers], axis=1)
+    coeffs, *_ = np.linalg.lstsq(A, ys, rcond=None)
+    coeffs = coeffs.astype(np.float32)
+    def _bits(f): return int(struct.unpack("I", struct.pack("f", float(f)))[0])
+    names = ["c1", "c3", "c5", "c7", "c9", "c11"]
+    return {n: _bits(c) for n, c in zip(names, coeffs)}
+
+
+def _emit_erf_kernel(kernel_dir: Path, N: int, D: int, dtype: str = "fp32") -> None:
+    """Emit the on-PE polynomial-Erf CSL build for a (N, D) tile shape.
+
+    Single shared kernel dir per (N, D); all Erf steps in the model
+    that match the configured tile shape reference this dir via
+    manifest `layer_dir`. The runtime dispatcher chunks each Erf
+    activation into [N, D] tiles.
+
+    v1.52 mixed precision: under dtype="fp16" the kernel files swap to
+    erf_f16.csl / erf_f16_layout.csl. The 6 polynomial coefficient
+    broadcast vectors stay f32 (uniform pattern with softmax_f16, where
+    f32 IS required); only input/output buffers go f16. Internal compute
+    cycle count unchanged from v1.32 — the win is bandwidth and pipeline
+    cleanliness when upstream/downstream layers are f16.
+
+    fp16 requires D % 2 == 0 (u32-paired transfer).
+    """
+    if dtype == "fp16" and D % 2:
+        raise ValueError(
+            f"erf-on-pe under --dtype fp16 requires D % 2 == 0 (got D={D}); "
+            f"f16 transfers are u32-paired and the buffer length must be even."
+        )
+    bits = _erf_coeff_bits()
+    if dtype == "fp16":
+        _copy_kernel("erf_f16_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("erf_f16.csl",        kernel_dir / "pe_program.csl")
+    else:
+        _copy_kernel("erf_layout.csl", kernel_dir / "layout.csl")
+        _copy_kernel("erf.csl",        kernel_dir / "pe_program.csl")
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "Erf", "kernel_N": int(N), "D": int(D),
+                    "coefficient_bits_u32": bits, "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE polynomial Erf compile (dtype={dtype}).
+#   1xN strip, one PE per row. N={N}, D={D}.
+#   Polynomial: y = x*(c1 + x^2*(c3 + x^2*(c5 + x^2*(c7 + x^2*(c9 + x^2*c11)))))
+set -eu
+
+cslc layout.csl \\
+    --params=N:{N},D:{D},c1_bits:{bits['c1']},c3_bits:{bits['c3']},c5_bits:{bits['c5']},c7_bits:{bits['c7']},c9_bits:{bits['c9']},c11_bits:{bits['c11']} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    template = _ERF_RUN_LAYER_FP16 if dtype == "fp16" else _ERF_RUN_LAYER
+    (kernel_dir / "run_layer.py").write_text(template, encoding="utf-8")
+
+
+def _gelu_coeff_bits() -> dict:
+    """Degree-7 polynomial coefficients for Q(u) where
+    GELU(x) = 0.5*x + 0.5*x^2 * Q(x^2). Fitted on u=[0, 16] (x=[-4, 4])
+    to scipy.special.erf-based GELU. max_abs_err 6.14e-4 theoretical,
+    9.91e-4 measured on simfab.
+
+    Coefficients sit in this function rather than a JSON cache because
+    they're stable + a regression test cross-checks them against the
+    polyfit on the fly.
+    """
+    return {
+        "q0": 1061961879,  # +7.9786054e-01
+        "q1": 3188192363,  # -1.3276831e-01
+        "q2": 1017172652,  # +1.9631706e-02
+        "q3": 3138365315,  # -2.1919914e-03
+        "q4": 960060539,   # +1.7677426e-04
+        "q5": 3072321092,  # -9.5307514e-06
+        "q6": 883021198,   # +3.0143967e-07
+        "q7": 2978959616,  # -4.1710562e-09 (subnormal in f16 -> mixed precision)
+    }
+
+
+def _emit_gelu_kernel(kernel_dir: Path, N: int, D: int, dtype: str = "fp16") -> None:
+    """Emit the on-PE polynomial-GELU CSL build for a (N, D) tile shape.
+
+    Single shared kernel dir per (N, D); all GELU steps in the model
+    that match the configured tile shape reference this dir via
+    manifest `layer_dir`. v1.65 Day 10: fp16 only (mixed-precision
+    internal — coefficients stay f32 since q7 ~4e-9 is subnormal in f16).
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"gelu-on-pe is fp16-only (no f32 sibling — internal poly body is "
+            f"f32 anyway). Got dtype={dtype!r}."
+        )
+    if D % 2:
+        raise ValueError(
+            f"gelu-on-pe requires D % 2 == 0 (got D={D}); f16 transfers "
+            f"are u32-paired and the buffer length must be even."
+        )
+    bits = _gelu_coeff_bits()
+    _copy_kernel("gelu_f16_layout.csl", kernel_dir / "layout.csl")
+    _copy_kernel("gelu_f16.csl",        kernel_dir / "pe_program.csl")
+    (kernel_dir / "meta.json").write_text(
+        json.dumps({"op": "Gelu", "kernel_N": int(N), "D": int(D),
+                    "coefficient_bits_u32": bits, "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    coeff_args = ",".join(f"{k}_bits:{v}" for k, v in bits.items())
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated by onnx2csl: on-PE polynomial GELU compile (dtype=fp16).\n"
+        f"#   1xN strip, one PE per row. N={N}, D={D}.\n"
+        f"#   Polynomial: y = 0.5*x + 0.5*x^2 * Q(x^2)  (Q degree-7, fit on [0, 16])\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=N:{N},D:{D},{coeff_args} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = kernel_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    # GELU is a unary kernel — same {x, y, tsc_*} symbol set as Erf/Softmax,
+    # so the v1.51.5 _ERF_RUN_LAYER_FP16 template works unchanged.
+    (kernel_dir / "run_layer.py").write_text(_ERF_RUN_LAYER_FP16, encoding="utf-8")
+
+
+def _emit_layernorm_kernel(layer_dir: Path, N: int, D: int, eps: float, dtype: str = "fp32") -> None:
+    """Emit the on-PE LayerNorm CSL build for a specific (N, D, eps).
+
+    The kernel is pinned to N at compile time. v1.20 packages this as
+    a bucket directory: each LayerNorm step has parent layer_dir
+    (carrying weights.npz) and one or more bucket subdirs `n8/`,
+    `n16/`, etc. — each its own complete CSL build.
+
+    v1.51: under dtype="fp16" the kernel files swap to layernorm_f16.csl /
+    layernorm_f16_layout.csl (v1.50). The eps_bits param stays a u32
+    of the f32 bit pattern — the f16 kernel does the cast u32→f32→f16
+    inside, so the host plumbing here doesn't change.
+    """
+    import struct
+    eps_bits = struct.unpack("I", struct.pack("f", float(eps)))[0]
+    if dtype == "fp16":
+        _copy_kernel("layernorm_f16_layout.csl", layer_dir / "layout.csl")
+        _copy_kernel("layernorm_f16.csl", layer_dir / "pe_program.csl")
+    else:
+        _copy_kernel("layernorm_layout.csl", layer_dir / "layout.csl")
+        _copy_kernel("layernorm.csl", layer_dir / "pe_program.csl")
+    # Per-bucket meta.json so run_layer.py can read kernel_N standalone.
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"kernel_N": int(N), "D": int(D), "eps": float(eps), "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE LayerNorm compile (dtype={dtype}).
+#   1xN strip, one PE per token. N={N}, D={D}, eps_bits={eps_bits} (eps={eps}).
+set -eu
+
+cslc layout.csl \\
+    --params=N:{N},D:{D},eps_bits:{eps_bits} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    template = _LAYERNORM_RUN_LAYER_FP16 if dtype == "fp16" else _LAYERNORM_RUN_LAYER
+    (layer_dir / "run_layer.py").write_text(template, encoding="utf-8")
+
+
+_GATHER_PE_BUDGET_BYTES = 40 * 1024  # leave ~8 KB for code + tsc + overhead
+
+
+def _gather_shape_fits(V: int, D: int, N: int) -> bool:
+    """Single-PE budget: data[V,D] + y[N,D] + indices[N] must fit
+    ~40 KB out of 48 KB SRAM."""
+    bytes_used = 2 * V * D + 2 * N * D + 4 * N
+    return bytes_used <= _GATHER_PE_BUDGET_BYTES
+
+
+def _pick_gather_grid(V: int, D: int, N: int,
+                       P_cols: tuple = (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)) -> "int | None":
+    """v1.65 Day 18 #3 Phase 2: pick smallest P_col that fits the
+    multi-PE row-shard Gather kernel for a given (V, D, N).
+
+    Per-PE bytes (independent of P_col):
+      indices:        N * 4
+      y_local + y:    2 * N * D * 2
+      f32 partial+reduced: 2 * N * D * 4
+    Per-PE bytes (scales with P_col):
+      data:           V_per_pe * D * 2  where V_per_pe = V / P_col
+
+    Total <= _GATHER_PE_BUDGET_BYTES. Returns smallest P_col that
+    fits, or None.
+    """
+    fixed = 4 * N + 4 * N * D + 8 * N * D
+    if fixed > _GATHER_PE_BUDGET_BYTES:
+        return None
+    remaining = _GATHER_PE_BUDGET_BYTES - fixed
+    for P in P_cols:
+        if V % P:
+            continue
+        V_per = V // P
+        if data_bytes := V_per * D * 2:
+            if data_bytes <= remaining:
+                return P
+    return None
+
+
+def _emit_gather_multi_kernel(layer_dir: Path, V: int, D: int, N: int,
+                                P_col: int, dtype: str = "fp16") -> None:
+    """v1.65 Day 18 #3 Phase 2: emit the multi-PE row-shard Gather build.
+
+    Each PE owns V/P_col rows of the embedding table. Per-call the
+    indices broadcast to every PE; PEs write their owned rows (zeros
+    elsewhere), mpi_x.reduce_fadds sums to root.
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"gather-multi-on-pe is fp16-only. Got dtype={dtype!r}."
+        )
+    if V % P_col:
+        raise ValueError(f"V={V} must be divisible by P_col={P_col}")
+    V_per_pe = V // P_col
+    if (V_per_pe * D) % 2:
+        raise ValueError(f"V_per_pe*D={V_per_pe*D} must be even for u32-paired transfer")
+    if (N * D) % 2:
+        raise ValueError(f"N*D={N*D} must be even")
+    _copy_kernel("gather_multi_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("gather_multi_f16.csl",        layer_dir / "pe_program.csl")
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"op": "Gather", "mode": "data_const",
+                    "kernel_kind": "gather_multi",
+                    "V": int(V), "D": int(D), "kernel_N": int(N),
+                    "P_col": int(P_col), "V_per_pe": int(V_per_pe),
+                    "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = P_col + 7
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated by onnx2csl: multi-PE row-shard Gather (dtype={dtype}).\n"
+        f"#   1x{P_col} PE strip. V={V}, V_per_pe={V_per_pe}, D={D}, N={N}.\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=V:{V},D:{D},N:{N},V_per_pe:{V_per_pe},P_col:{P_col} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(
+        "# v1.65 Day 18 #3 Phase 2-N: driven by the persistent pool via\n"
+        "# kernel_session_driver.py _load_gather_multi_fp16 /\n"
+        "# _run_gather_multi_fp16. Direct per-call execution lives in\n"
+        "# experiments/gather_multi_f16_smoke/run_smoke.py.\n",
+        encoding="utf-8",
+    )
+
+
+_GATHER_N_TILE_CANDIDATES: tuple = (1, 2, 4, 8, 16, 32, 64)
+
+
+def _pick_gather_grid_chunked(V: int, D: int, N: int,
+                                 P_cols: tuple = (2, 4, 8, 16, 32, 64, 128,
+                                                  256, 512, 1024, 2048,
+                                                  4096, 8192),
+                                 N_TILES: tuple = _GATHER_N_TILE_CANDIDATES
+                                 ) -> "tuple[int, int] | None":
+    """v1.65 Day 18 #3 Phase 3: pick (P_col, N_TILE) for the chunked
+    row-shard kernel. The Phase 2 picker only sized partial/reduced at
+    N*D; this picker shrinks them to N_TILE*D and folds N_TILE into the
+    search.
+
+    Per-PE bytes (Phase 3 layout):
+      indices:     N * 4               (full)
+      y output:    N * D * 2           (full, on all PEs because they
+                                         share pe_program.csl)
+      y_local:     N_TILE * D * 2      (tile-sized)
+      partial f32: N_TILE * D * 4      (tile-sized)
+      reduced f32: N_TILE * D * 4      (tile-sized)
+      data shard:  V_per_pe * D * 2    (V/P_col)
+
+    Returns the (P_col, N_TILE) pair with smallest P_col that fits,
+    preferring the largest N_TILE at that P_col (fewest reduce passes).
+    Returns None if no combination fits.
+    """
+    if N <= 0 or D <= 0 or V <= 0:
+        return None
+    # Iterate smallest P_col first to minimize fabric width.
+    for P in P_cols:
+        if V % P:
+            continue
+        V_per = V // P
+        data_bytes = V_per * D * 2
+        # Try largest N_TILE first at this P_col.
+        for n_tile in sorted({nt for nt in N_TILES if nt <= N and N % nt == 0},
+                              reverse=True):
+            fixed = 4 * N + 2 * N * D + 2 * n_tile * D + 8 * n_tile * D
+            total = fixed + data_bytes
+            if total <= _GATHER_PE_BUDGET_BYTES:
+                return (P, n_tile)
+    return None
+
+
+def _emit_gather_multi_chunked_kernel(layer_dir: Path, V: int, D: int,
+                                        N: int, N_TILE: int, P_col: int,
+                                        dtype: str = "fp16") -> None:
+    """v1.65 Day 18 #3 Phase 3: emit the chunked multi-PE row-shard
+    Gather build. Same row-shard topology as Phase 2 but the per-PE
+    f32 partial scratch is sized N_TILE*D, with N_TILES = N/N_TILE
+    sequential reduce passes inside one kernel launch.
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"gather-multi-chunked-on-pe is fp16-only. Got dtype={dtype!r}."
+        )
+    if V % P_col:
+        raise ValueError(f"V={V} must be divisible by P_col={P_col}")
+    if N_TILE <= 0 or N_TILE > N or N % N_TILE:
+        raise ValueError(f"N_TILE={N_TILE} must divide N={N} and be >=1")
+    V_per_pe = V // P_col
+    if (V_per_pe * D) % 2:
+        raise ValueError(f"V_per_pe*D={V_per_pe*D} must be even for u32-paired transfer")
+    if (N * D) % 2:
+        raise ValueError(f"N*D={N*D} must be even")
+    if (N_TILE * D) % 2:
+        raise ValueError(f"N_TILE*D={N_TILE*D} must be even")
+    _copy_kernel("gather_multi_chunked_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("gather_multi_chunked_f16.csl",        layer_dir / "pe_program.csl")
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"op": "Gather", "mode": "data_const",
+                    "kernel_kind": "gather_multi_chunked",
+                    "V": int(V), "D": int(D), "kernel_N": int(N),
+                    "N_TILE": int(N_TILE),
+                    "P_col": int(P_col), "V_per_pe": int(V_per_pe),
+                    "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = P_col + 7
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated by onnx2csl: chunked multi-PE row-shard Gather (dtype={dtype}).\n"
+        f"#   1x{P_col} PE strip. V={V}, V_per_pe={V_per_pe}, D={D}, N={N}, N_TILE={N_TILE}.\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=V:{V},D:{D},N:{N},N_TILE:{N_TILE},V_per_pe:{V_per_pe},P_col:{P_col} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(
+        "# v1.65 Day 18 #3 Phase 3: driven by the persistent pool via\n"
+        "# kernel_session_driver.py _load_gather_multi_chunked_fp16 /\n"
+        "# _run_gather_multi_chunked_fp16. The per-call protocol matches\n"
+        "# the Phase 2 multi kernel — host sees one launch per call, the\n"
+        "# kernel internally iterates N/N_TILE tiles.\n",
+        encoding="utf-8",
+    )
+
+
+def _pick_gather_grid_host_tiled(V: int, D: int, N: int,
+                                    P_cols: tuple = (2, 4, 8, 16, 32, 64, 128,
+                                                     256, 512, 1024, 2048,
+                                                     4096, 8192, 16384),
+                                    N_HOST_TILES: tuple = (16, 8, 4, 2, 1)
+                                    ) -> "tuple[int, int] | None":
+    """v1.65 Day 18 #3 Phase 5: pick (P_col, N_HOST_TILE) for the
+    host-side tiled gather variant. Compiles the Phase 2 multi kernel
+    with N = N_HOST_TILE; the host then loops N_orig / N_HOST_TILE
+    times per call, broadcasting one indices slice per iteration and
+    accumulating y tiles on the host. The on-PE y allocation collapses
+    to N_HOST_TILE * D, which unlocks DistilBERT-scale (V=30522 D=768)
+    where Phase 3's per-PE y[N*D] = 24 KB is the bottleneck.
+
+    Per-PE bytes (Phase 2 kernel compiled with N := N_HOST_TILE):
+      indices:        N_HOST_TILE * 4
+      y_local + y:    2 * N_HOST_TILE * D * 2 = 4 * N_HOST_TILE * D
+      f32 partial+reduced: 2 * N_HOST_TILE * D * 4 = 8 * N_HOST_TILE * D
+      data shard:     V_per_pe * D * 2
+
+    Prefer smallest P_col first (smallest fabric), then LARGEST
+    N_HOST_TILE at that P_col (fewest host launches per call).
+    Caller's N must be divisible by the chosen N_HOST_TILE.
+    """
+    if N <= 0 or D <= 0 or V <= 0:
+        return None
+    for P in P_cols:
+        # Phase 5 allows V to NOT divide P_col; the loader zero-pads
+        # the embedding table up to V_per_pe * P_col rows. This is
+        # essential for DistilBERT (V=30522 has only the trivial
+        # divisor P=2 among our candidates).
+        V_per = -(-V // P)  # ceil division
+        data_bytes = V_per * D * 2
+        for ht in sorted({t for t in N_HOST_TILES if t <= N and N % t == 0},
+                          reverse=True):
+            fixed = 4 * ht + 4 * ht * D + 8 * ht * D
+            if fixed + data_bytes <= _GATHER_PE_BUDGET_BYTES:
+                return (P, ht)
+    return None
+
+
+def _emit_gather_multi_host_tiled_kernel(layer_dir: Path, V: int, D: int,
+                                            N: int, N_HOST_TILE: int,
+                                            P_col: int, dtype: str = "fp16") -> None:
+    """v1.65 Day 18 #3 Phase 5: emit the host-tiled multi-PE Gather
+    build. Re-uses the Phase 2 kernel files (gather_multi_f16.csl +
+    layout) but compiles cslc with N := N_HOST_TILE. The host runner
+    loops N / N_HOST_TILE times per call, streaming one tile of
+    indices in + one tile of y out per iteration. The kernel itself
+    is unchanged — only the host-side per-call protocol differs.
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"gather-multi-host-tiled-on-pe is fp16-only. Got dtype={dtype!r}."
+        )
+    if N_HOST_TILE <= 0 or N_HOST_TILE > N or N % N_HOST_TILE:
+        raise ValueError(
+            f"N_HOST_TILE={N_HOST_TILE} must divide N={N} and be >=1"
+        )
+    # Phase 5: ceil-divide so V can exceed V_per_pe * (P_col - 1). The
+    # loader zero-pads to V_per_pe * P_col rows. The kernel's
+    # comptime_assert(V_per_pe * P_col >= V) still holds.
+    V_per_pe = -(-V // P_col)
+    if (V_per_pe * D) % 2:
+        raise ValueError(f"V_per_pe*D={V_per_pe*D} must be even for u32-paired transfer")
+    if (N_HOST_TILE * D) % 2:
+        raise ValueError(
+            f"N_HOST_TILE*D={N_HOST_TILE*D} must be even (u32-paired transfer)"
+        )
+    _copy_kernel("gather_multi_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("gather_multi_f16.csl",        layer_dir / "pe_program.csl")
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"op": "Gather", "mode": "data_const",
+                    "kernel_kind": "gather_multi_host_tiled",
+                    "V": int(V), "D": int(D),
+                    "kernel_N": int(N_HOST_TILE),
+                    "N_HOST": int(N),
+                    "N_HOST_TILE": int(N_HOST_TILE),
+                    "P_col": int(P_col), "V_per_pe": int(V_per_pe),
+                    "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = P_col + 7
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated by onnx2csl: host-tiled multi-PE row-shard Gather (dtype={dtype}).\n"
+        f"#   1x{P_col} PE strip. V={V}, V_per_pe={V_per_pe}, D={D},\n"
+        f"#   caller N={N}, per-launch N (host tile) = {N_HOST_TILE}.\n"
+        f"#   Host runner loops {N // N_HOST_TILE} times per call.\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=V:{V},D:{D},N:{N_HOST_TILE},V_per_pe:{V_per_pe},P_col:{P_col} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(
+        "# v1.65 Day 18 #3 Phase 5: driven by the persistent pool via\n"
+        "# kernel_session_driver.py _load_gather_multi_host_tiled_fp16 /\n"
+        "# _run_gather_multi_host_tiled_fp16. The kernel is the Phase 2\n"
+        "# multi-PE program compiled with N := N_HOST_TILE; the host\n"
+        "# runner loops N_HOST / N_HOST_TILE times per call, slicing\n"
+        "# indices in and concatenating y tiles back to the full output.\n",
+        encoding="utf-8",
+    )
+
+
+def _emit_gather_kernel(layer_dir: Path, V: int, D: int, N: int,
+                         dtype: str = "fp16") -> None:
+    """v1.65 Day 12-13: emit on-PE Gather (embedding-lookup) build.
+
+    fp16-only. Single-PE kernel — the entire embedding table is staged
+    on one PE at session load and never moves. Per-call payload is just
+    the [N] u32 index buffer plus the [N, D] f16 output. Bit-exact vs
+    numpy data[indices] (indexed memcpy, no arithmetic).
+
+    Storage budget enforced by _gather_shape_fits: V*D*2 + N*D*2 + N*4
+    bytes must fit ~40 KB / 48 KB SRAM.
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"gather-on-pe is fp16-only (no f32 sibling). Got dtype={dtype!r}."
+        )
+    if (V * D) % 2:
+        raise ValueError(
+            f"gather-on-pe requires V*D even (got V={V} D={D}); f16 transfers "
+            f"are u32-paired and the buffer length must be even."
+        )
+    if (N * D) % 2:
+        raise ValueError(
+            f"gather-on-pe requires N*D even (got N={N} D={D})."
+        )
+    if not _gather_shape_fits(V, D, N):
+        raise ValueError(
+            f"gather-on-pe shape V={V} D={D} N={N} doesn't fit single PE "
+            f"(needs {2*V*D + 2*N*D + 4*N} bytes, budget {_GATHER_PE_BUDGET_BYTES}). "
+            f"Multi-PE row-shard variant is future work."
+        )
+    _copy_kernel("gather_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("gather_f16.csl",        layer_dir / "pe_program.csl")
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"op": "Gather", "mode": "data_const",
+                    "V": int(V), "D": int(D), "kernel_N": int(N),
+                    "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated by onnx2csl: on-PE Gather compile (dtype={dtype}).\n"
+        f"#   1x1 PE strip. V={V}, D={D}, N={N}.\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=V:{V},D:{D},N:{N} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        "    --fabric-dims=8,3 --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(_GATHER_RUN_LAYER_FP16, encoding="utf-8")
+
+
+def _emit_ln_add_kernel(layer_dir: Path, N: int, D: int, eps: float, dtype: str = "fp16") -> None:
+    """v1.65 Day 11: emit on-PE fused Add+LayerNorm build for (N, D, eps).
+
+    fp16-only: f16 in-place fold (x = x + residual), f16 reductions,
+    f32-internal invsqrt + cast back. Same eps_bits u32 pattern as
+    layernorm_f16 (cast inside the kernel) so host plumbing matches.
+    """
+    if dtype != "fp16":
+        raise ValueError(
+            f"ln-add-on-pe is fp16-only (no f32 sibling). Got dtype={dtype!r}."
+        )
+    if D % 2:
+        raise ValueError(
+            f"ln-add-on-pe requires D % 2 == 0 (got D={D}); f16 transfers "
+            f"are u32-paired and the buffer length must be even."
+        )
+    import struct
+    eps_bits = struct.unpack("I", struct.pack("f", float(eps)))[0]
+    _copy_kernel("ln_add_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("ln_add_f16.csl",        layer_dir / "pe_program.csl")
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"op": "FusedLnAdd", "kernel_N": int(N), "D": int(D),
+                    "eps": float(eps), "dtype": dtype}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE fused Add+LayerNorm compile (dtype={dtype}).
+#   1xN strip, one PE per token. N={N}, D={D}, eps_bits={eps_bits} (eps={eps}).
+set -eu
+
+cslc layout.csl \\
+    --params=N:{N},D:{D},eps_bits:{eps_bits} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    (layer_dir / "run_layer.py").write_text(_LN_ADD_RUN_LAYER_FP16, encoding="utf-8")
+
+
+def _emit_rmsnorm_kernel(layer_dir: Path, N: int, D: int, eps: float, dtype: str = "fp16") -> None:
+    """Emit the on-PE RMSNorm CSL build for a specific (N, D, eps). v1.51.
+
+    Mirrors the LayerNorm bucket structure. RMSNorm has no f32 on-PE
+    path in v1.51 — this function is only called when dtype="fp16",
+    where it stages rmsnorm_f16.csl (v1.50). Same eps_bits u32 pattern
+    as LayerNorm so the kernel param plumbing matches.
+    """
+    if dtype != "fp16":
+        raise ValueError(f"_emit_rmsnorm_kernel only supports dtype='fp16' in v1.51 (got {dtype!r})")
+    import struct
+    eps_bits = struct.unpack("I", struct.pack("f", float(eps)))[0]
+    _copy_kernel("rmsnorm_f16_layout.csl", layer_dir / "layout.csl")
+    _copy_kernel("rmsnorm_f16.csl", layer_dir / "pe_program.csl")
+    (layer_dir / "meta.json").write_text(
+        json.dumps({"kernel_N": int(N), "D": int(D), "eps": float(eps),
+                    "dtype": dtype, "op": "RmsNorm"}, indent=2),
+        encoding="utf-8",
+    )
+    fabric_w = N + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: on-PE RMSNorm compile (dtype={dtype}).
+#   1xN strip, one PE per token. N={N}, D={D}, eps_bits={eps_bits} (eps={eps}).
+set -eu
+
+cslc layout.csl \\
+    --params=N:{N},D:{D},eps_bits:{eps_bits} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    # Reuse the LayerNorm run_layer.py — RMSNorm shares the same
+    # {x, gamma, y} symbol subset (no beta), and the f16 packing pattern
+    # is identical. The driver checks meta["op"] == "RmsNorm" to skip
+    # the beta load. (Run-script content lives in _RMSNORM_RUN_LAYER.)
+    (layer_dir / "run_layer.py").write_text(_RMSNORM_RUN_LAYER, encoding="utf-8")
+
+
+_DWCONV_RUN_LAYER = '''"""On-PE depthwise Conv per-position driver.
+
+Receives [N, C, K] im2col patches (one [C, K] slice per spatial
+position) and emits [N, C] outputs. Each PE owns a single [K]
+filter and produces one scalar per call. The host loops over the
+N spatial positions; the orchestrator above us assembled the
+im2col structure.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+def run_layer(input_path: Path, output_path: Path) -> None:
+    here = Path(__file__).parent
+    meta = json.loads((here / "meta.json").read_text())
+    weights = np.load(here / "weights.npz")
+
+    C = int(meta["channels"])
+    kh, kw = int(meta["kernel_h"]), int(meta["kernel_w"])
+    K = kh * kw
+    W = weights["W"].astype(np.float32).reshape(C, K)  # per-PE filter
+    b = weights["b"].astype(np.float32)
+
+    X = np.load(input_path).astype(np.float32)
+    if X.ndim != 3 or X.shape[1] != C or X.shape[2] != K:
+        raise ValueError(f"input shape {X.shape} != (*, {C}, {K})")
+    N = X.shape[0]
+
+    runner = SdkRuntime("out")
+    sym_W = runner.get_id("W"); sym_b = runner.get_id("b")
+    sym_x = runner.get_id("x"); sym_y = runner.get_id("y")
+    sym_tsc_start = runner.get_id("tsc_start")
+    sym_tsc_end   = runner.get_id("tsc_end")
+    runner.load(); runner.run()
+
+    # Stage W and b ONCE per session (one filter per PE).
+    runner.memcpy_h2d(sym_W, W.ravel(),
+        0, 0, C, 1, K, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_b, b,
+        0, 0, C, 1, 1, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    Y = np.zeros((N, C), dtype=np.float32)
+    y_buf = np.zeros(C, dtype=np.float32)
+    tsc_start_buf = np.zeros((C, 2), dtype=np.uint32)
+    tsc_end_buf   = np.zeros((C, 2), dtype=np.uint32)
+    for i in range(N):
+        # Per-channel patch slice — NOT broadcast. Each PE gets its own row.
+        runner.memcpy_h2d(sym_x, X[i].ravel(),
+            0, 0, C, 1, K, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+            order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        runner.memcpy_d2h(y_buf, sym_y,
+            0, 0, C, 1, 1, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+            order=MemcpyOrder.ROW_MAJOR)
+        Y[i] = y_buf
+    # Capture TSC after the last position.
+    runner.memcpy_d2h(tsc_start_buf, sym_tsc_start,
+        0, 0, C, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_end_buf, sym_tsc_end,
+        0, 0, C, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    runner.stop()
+    np.save(output_path, Y)
+    def _u48(buf_row):
+        words = buf_row.view(np.uint16)
+        return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+    starts = np.array([_u48(tsc_start_buf[p]) for p in range(C)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_end_buf[p])   for p in range(C)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(output_path.with_suffix(".tsc.npz"),
+             tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    print(f"dwconv: N={N} C={C} K={K} -> {Y.shape}  "
+          f"per-PE cycles (last position): max={int(elapsed.max())} min={int(elapsed.min())} mean={float(elapsed.mean()):.1f}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    run_layer(args.input, args.output)
+'''
+
+
+# v1.21 Cut 1.5: persistent cs_python session driver. The SDK simulator
+# enforces one Simfabric per process (verified by sniff_sequential_runtime
+# 2026-05-08: opening a 2nd SdkRuntime asserts simfab_api.cc:163), so this
+# driver opens ONE SdkRuntime per unique (N,D,eps) shape and reuses it for
+# every LN call of that shape. The orchestrator routes 14 (DistilBERT) /
+# 25 (ViT,GPT-2) calls into the same runtime via a JSONL stdin protocol.
+# Wins: 1× container-mount + 1× SdkRuntime load (was 14×) per inference.
+_LN_SESSION_DRIVER = r'''"""On-PE LayerNorm session driver — runs inside cs_python.
+
+Reads JSONL requests on stdin, writes JSONL responses on stdout.
+Maintains one SdkRuntime per unique (N, D, eps) shape (Simfabric
+singleton constraint forces one-shape-per-process; mixed-shape
+inferences fall back to per-call cs_python in the orchestrator).
+
+Protocol (one JSON object per line, both directions):
+    request:  {"action": "ln", "bucket_dir": "...", "weights_path": "...",
+               "x_path": "...", "y_path": "..."}
+              {"action": "exit"}
+    response: {"ok": true, "cycles_max": int, "cycles_min": int}
+              {"ok": false, "error": "..."}
+
+The first request opens SdkRuntime("out") under bucket_dir. All
+subsequent same-shape requests reuse it (different gamma/beta/x via
+memcpy). Different-shape requests error so the orchestrator can fall
+back to per-call cs_python for those.
+"""
+from __future__ import annotations
+import json
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+# Single global runtime keyed by (N, D, eps_bits). At most one entry —
+# we only ever open one Simfabric per process. The dict is here so a
+# future SDK that lifts the singleton constraint Just Works.
+RUNTIMES: dict = {}
+
+
+def _pack_f16_pairs(arr: np.ndarray) -> np.ndarray:
+    """v1.51.5: cast to f16, view as u32 pairs for MEMCPY_32BIT."""
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def _key(meta: dict) -> tuple:
+    eps_bits = struct.unpack("I", struct.pack("f", float(meta["eps"])))[0]
+    # v1.51.5: dtype is part of the singleton key — fp16 and fp32
+    # builds at the same (N, D, eps) are different runtimes.
+    dtype = meta.get("dtype", "fp32")
+    return (int(meta["kernel_N"]), int(meta["D"]), int(eps_bits), dtype)
+
+
+def _open_bucket(bucket_dir: Path) -> dict:
+    meta = json.loads((bucket_dir / "meta.json").read_text())
+    key = _key(meta)
+    cached = RUNTIMES.get(key)
+    if cached is not None:
+        return cached
+    if RUNTIMES:
+        # Different shape requested but we've already burned the one
+        # Simfabric this process is allowed.
+        existing = list(RUNTIMES.keys())[0]
+        raise RuntimeError(
+            f"simfab singleton: process already owns runtime for "
+            f"(N,D,eps_bits,dtype)={existing}; cannot open new one for {key}"
+        )
+    cwd_save = os.getcwd()
+    os.chdir(bucket_dir)
+    try:
+        runner = SdkRuntime("out")
+        syms = {n: runner.get_id(n) for n in
+                ("x", "gamma", "beta", "y", "tsc_start", "tsc_end")}
+        runner.load()
+        runner.run()
+    finally:
+        os.chdir(cwd_save)
+    state = {"runner": runner, "syms": syms,
+             "N": int(meta["kernel_N"]), "D": int(meta["D"]),
+             "dtype": meta.get("dtype", "fp32"),
+             "first_bucket": str(bucket_dir)}
+    RUNTIMES[key] = state
+    return state
+
+
+def _u48(row: np.ndarray) -> int:
+    words = row.view(np.uint16)
+    return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+
+
+def handle_ln(req: dict) -> dict:
+    bucket_dir = Path(req["bucket_dir"]).resolve()
+    weights_path = Path(req["weights_path"]).resolve()
+    x_path = Path(req["x_path"]).resolve()
+    y_path = Path(req["y_path"]).resolve()
+    state = _open_bucket(bucket_dir)
+    runner = state["runner"]; syms = state["syms"]
+    N, D = state["N"], state["D"]
+    is_fp16 = state.get("dtype") == "fp16"
+
+    npz = np.load(weights_path)
+    gamma = npz["gamma"].astype(np.float32).reshape(-1)
+    beta = npz["beta"].astype(np.float32).reshape(-1)
+    if gamma.size != D or beta.size != D:
+        return {"ok": False, "error": f"weights D={gamma.size},{beta.size} != {D}"}
+    gamma_n = np.tile(gamma, (N, 1))
+    beta_n = np.tile(beta, (N, 1))
+
+    x = np.load(x_path).astype(np.float32)
+    if x.shape != (N, D):
+        return {"ok": False, "error": f"x shape {x.shape} != ({N},{D})"}
+
+    if is_fp16:
+        # v1.51.5: fp16 pack/unpack siblings of the f32 path. Same
+        # protocol; only the wire data dtype changes.
+        if D % 2:
+            return {"ok": False, "error": f"D={D} must be even for f16 u32-packed transfer"}
+        elems_per_pe_u32 = D // 2
+        gamma_u32 = _pack_f16_pairs(gamma_n.ravel())
+        beta_u32  = _pack_f16_pairs(beta_n.ravel())
+        x_u32     = _pack_f16_pairs(x.ravel())
+        runner.memcpy_h2d(syms["gamma"], gamma_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(syms["beta"],  beta_u32,  0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(syms["x"],     x_u32,     0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+        runner.memcpy_d2h(y_u32, syms["y"], 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+        np.save(y_path, y_f16)
+    else:
+        runner.memcpy_h2d(syms["gamma"], gamma_n.ravel(), 0, 0, N, 1, D, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(syms["beta"], beta_n.ravel(), 0, 0, N, 1, D, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(syms["x"], x.ravel(), 0, 0, N, 1, D, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        y_buf = np.zeros(N * D, dtype=np.float32)
+        runner.memcpy_d2h(y_buf, syms["y"], 0, 0, N, 1, D, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        np.save(y_path, y_buf.reshape(N, D))
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    return {"ok": True,
+            "cycles_max": int(elapsed.max()),
+            "cycles_min": int(elapsed.min()),
+            "cycles_mean": float(elapsed.mean()),
+            "dtype": state.get("dtype", "fp32")}
+
+
+def shutdown() -> None:
+    for state in RUNTIMES.values():
+        try:
+            state["runner"].stop()
+        except Exception:
+            pass
+    RUNTIMES.clear()
+
+
+def main() -> int:
+    # Send a ready ack first so the orchestrator knows we're up. Using
+    # a ready handshake (rather than just trusting Popen) lets the
+    # orchestrator distinguish "child crashed at import" from "child is
+    # idle waiting for a request".
+    sys.stdout.write(json.dumps({"ok": True, "ready": True, "pid": os.getpid()}) + "\n")
+    sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"ok": False, "error": f"bad json: {e}"}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        action = req.get("action")
+        try:
+            if action == "ln":
+                t0 = time.perf_counter()
+                resp = handle_ln(req)
+                resp["wall_ms"] = (time.perf_counter() - t0) * 1000.0
+            elif action == "exit":
+                shutdown()
+                sys.stdout.write(json.dumps({"ok": True, "exiting": True}) + "\n")
+                sys.stdout.flush()
+                return 0
+            else:
+                resp = {"ok": False, "error": f"unknown action {action!r}"}
+        except Exception as e:
+            import traceback
+            resp = {"ok": False,
+                    "error": f"{type(e).__name__}: {e}",
+                    "trace": traceback.format_exc()}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+
+    shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+_PER_PE_BUDGET_BYTES = 47 * 1024  # 47 KB; ~1 KB headroom under the 48 KB cap
+
+
+_WIDTH_CANDIDATES = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512]
+
+
+def _pick_width_batched_fp16(out_dim: int, in_dim: int, batch_n: int) -> tuple[int, int]:
+    """v1.61.5: width picker for the in-launch row-batched fp16 Gemm at a
+    FIXED batch_n. See _pick_width_and_batch_n_fp16 for the auto-batch
+    variant used when the model has heterogeneous K across Gemms.
+
+    Per-PE storage = (W + b + X + Y) bytes:
+       W = rows_per_pe * in_dim * 2
+       b = rows_per_pe * 2
+       X = batch_n * in_dim * 2
+       Y = batch_n * rows_per_pe * 2
+    """
+    for width in _WIDTH_CANDIDATES:
+        rows_per_pe = (out_dim + width - 1) // width
+        per_pe_bytes = (
+            rows_per_pe * in_dim * 2 +
+            rows_per_pe * 2 +
+            batch_n * in_dim * 2 +
+            batch_n * rows_per_pe * 2
+        )
+        if per_pe_bytes <= _PER_PE_BUDGET_BYTES:
+            return width, rows_per_pe
+    raise OverflowError(
+        f"batched-fp16 Gemm [{in_dim} -> {out_dim}] @ batch_n={batch_n} "
+        f"doesn't fit even at width={_WIDTH_CANDIDATES[-1]}. Reduce "
+        f"batch_n or shard further."
+    )
+
+
+def _pick_width_and_batch_n_fp16(out_dim: int, in_dim: int,
+                                   batch_n_max: int) -> tuple[int, int, int]:
+    """v1.61.5: pick the LARGEST batch_n in [1, batch_n_max] that fits SRAM
+    plus the corresponding (width, rows_per_pe). Used when emit_cnn is
+    called with a per-build batch_n target but individual Gemms have
+    different K — large-K Gemms (FFN-down 3072->768) auto-degrade to
+    batch_n=2 or 4, small-K Gemms get the full target.
+
+    The X buffer alone is batch_n * in_dim * 2 bytes; for in_dim=3072
+    fp16 with the 47 KB budget, batch_n max is floor(47*1024/3072/2) = 7
+    if no other buffers competed. With W + b + Y also there, max is
+    typically 4 at K=3072.
+    """
+    for batch_n in range(batch_n_max, 0, -1):
+        # batch_n must keep buffer lengths even (u32-paired transfer).
+        if (batch_n * in_dim) % 2 or (batch_n * out_dim) % 2:
+            continue
+        for width in _WIDTH_CANDIDATES:
+            rows_per_pe = (out_dim + width - 1) // width
+            if (batch_n * rows_per_pe) % 2 or rows_per_pe % 2:
+                continue
+            per_pe_bytes = (
+                rows_per_pe * in_dim * 2 +
+                rows_per_pe * 2 +
+                batch_n * in_dim * 2 +
+                batch_n * rows_per_pe * 2
+            )
+            if per_pe_bytes <= _PER_PE_BUDGET_BYTES:
+                return width, rows_per_pe, batch_n
+    # batch_n=1 falls through to the legacy gemm_fp16.csl path; emitter
+    # signals this via batch_n=1 return.
+    raise OverflowError(
+        f"batched-fp16 Gemm [{in_dim} -> {out_dim}] doesn't fit at any "
+        f"batch_n >= 1 with even-divisibility. Increase per-PE budget or "
+        f"check shape parity."
+    )
+
+
+def _pick_width_batched_parallel_fp16(out_dim: int, in_dim: int) -> tuple[int, int]:
+    """v1.70 Day 5: width picker for wafer-parallel batched_gemm path.
+
+    Per-PE storage is INDEPENDENT of batch_size (slices live on different
+    fabric rows; each PE only holds its own shard, not a batch dimension):
+       W = rows_per_pe * in_dim * 2
+       b = rows_per_pe * 2
+       x = in_dim * 2
+       y = rows_per_pe * 2
+
+    Smaller than the v1.61.5 batched picker (which had batch_n*in_dim
+    and batch_n*rows_per_pe terms). The freed budget means lower-width
+    fits, which means fewer PEs per slice. The B dimension is handled
+    by adding rows to the fabric.
+
+    Returns (width, rows_per_pe). Even-divisibility constraints:
+       rows_per_pe * in_dim must be even  (W u32-pair packing)
+       rows_per_pe must be even           (b / y u32-pair packing)
+       in_dim must be even                (x u32-pair packing)
+    """
+    if in_dim % 2:
+        raise ValueError(
+            f"batched-parallel fp16 Gemm requires in_dim={in_dim} to be even "
+            f"(u32-paired x transfer)"
+        )
+    for width in _WIDTH_CANDIDATES:
+        rows_per_pe = (out_dim + width - 1) // width
+        if rows_per_pe % 2:
+            continue
+        if (rows_per_pe * in_dim) % 2:
+            continue
+        per_pe_bytes = (
+            rows_per_pe * in_dim * 2 +
+            rows_per_pe * 2 +
+            in_dim * 2 +
+            rows_per_pe * 2
+        )
+        if per_pe_bytes <= _PER_PE_BUDGET_BYTES:
+            return width, rows_per_pe
+    raise OverflowError(
+        f"batched-parallel fp16 Gemm [{in_dim} -> {out_dim}] doesn't fit "
+        f"at any width up to {_WIDTH_CANDIDATES[-1]}. Need a wider candidate "
+        f"or shard further."
+    )
+
+
+def _emit_gemm_layer_for_cnn(layer_dir: Path, gemm: GemmLayer, dtype: str = "fp32",
+                              batch_n: int = 1) -> None:
+    """Emit a per-Gemm build dir.
+
+    v1.51: dtype="fp16" swaps kernel files to gemm_fp16.csl /
+    layout_template_fp16.csl. The persistent session pool's
+    _load_gemm_fp16 / _run_gemm_fp16 (v1.51.5) drives it per-row.
+
+    v1.61.5: when dtype="fp16" AND batch_n > 1, swap to the in-launch
+    row-batched gemm_batched_fp16.csl / layout_template_batched_fp16.csl.
+    The pool routes via _load_gemm_batched_fp16 / _run_gemm_batched_fp16.
+    Width is recomputed by _pick_width_batched_fp16 to make room for
+    the [batch_n, K] X buffer + [batch_n, M_per_pe] Y buffer per PE.
+    """
+    layer_dir.mkdir(parents=True, exist_ok=True)
+
+    use_batched = (dtype == "fp16" and batch_n > 1)
+    actual_batch_n = batch_n
+    if use_batched:
+        # Per-Gemm auto-pick: find the largest batch_n in [1, batch_n_max]
+        # that fits SRAM. Large-K Gemms (e.g. DistilBERT FFN-down
+        # 3072->768) auto-degrade to batch_n=2/4; small-K Gemms keep
+        # the full target. Falls through to legacy gemm_fp16 path if
+        # nothing >= 2 fits.
+        try:
+            width, rows_per_pe, actual_batch_n = (
+                _pick_width_and_batch_n_fp16(gemm.out_dim, gemm.in_dim, batch_n)
+            )
+        except OverflowError:
+            actual_batch_n = 1
+        if actual_batch_n <= 1:
+            use_batched = False
+    if not use_batched:
+        width, rows_per_pe = _pick_width(gemm.out_dim, gemm.in_dim)
+    W_padded, b_padded, m_padded = _pad_gemm(gemm, width)
+
+    if use_batched:
+        _copy_kernel("layout_template_batched_fp16.csl", layer_dir / "layout.csl")
+        _copy_kernel("gemm_batched_fp16.csl",            layer_dir / "pe_program.csl")
+    else:
+        layout_file, kernel_file = _gemm_kernel_files(dtype)
+        _copy_kernel(layout_file, layer_dir / "layout.csl")
+        _copy_kernel(kernel_file, layer_dir / "pe_program.csl")
+    np.savez(layer_dir / "weights.npz", W=W_padded, b=b_padded)
+
+    meta = {
+        "M_real": gemm.out_dim,
+        "M_padded": m_padded,
+        "K": gemm.in_dim,
+        "width": width,
+        "rows_per_pe": rows_per_pe,
+        "dtype": dtype,
+        "op": "Gemm",
+    }
+    if use_batched:
+        meta["batch_n"] = int(actual_batch_n)
+    (layer_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    if use_batched:
+        # Custom commands.sh for the batched layout (extra param N).
+        fabric_w = width + 7
+        script = (
+            "#!/usr/bin/env bash\n"
+            f"# Auto-generated v1.61.5: batched fp16 Gemm {gemm.name}\n"
+            f"#   M={gemm.out_dim} (padded {m_padded}, width={width}, rows_per_pe={rows_per_pe})\n"
+            f"#   K={gemm.in_dim}, batch_n={actual_batch_n} rows per launch (target was {batch_n}).\n"
+            "set -eu\n\n"
+            "cslc layout.csl \\\n"
+            f"    --params=N:{actual_batch_n},M_per_pe:{rows_per_pe},K:{gemm.in_dim},width:{width} \\\n"
+            "    --memcpy --channels=1 \\\n"
+            "    --arch=wse2 \\\n"
+            f"    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\\n"
+            "    -o out\n"
+        )
+        target = layer_dir / "commands.sh"
+        target.write_bytes(script.encode("utf-8"))
+        try:
+            target.chmod(0o755)
+        except (PermissionError, NotImplementedError):
+            pass
+        # Per-call run_layer.py: fall back to the existing fp16 template
+        # (single-row); the persistent pool path is what actually drives
+        # the batched kernel. Documenting this asymmetry: per-call cs_python
+        # fallback is rare under v1.51.5 pool; if it fires under fp16,
+        # behavior is "still correct, just slower than batched". v1.62
+        # can ship a batched run_layer.py.
+        _emit_run_layer(layer_dir, dtype=dtype)
+    else:
+        _emit_commands_sh(layer_dir, gemm, width, rows_per_pe)
+        _emit_run_layer(layer_dir, dtype=dtype)
+
+
+def _emit_gemm_layer_batched_parallel(layer_dir: Path, gemm: GemmLayer,
+                                       batch_size: int) -> None:
+    """v1.70 Day 5: emit a wafer-parallel batched_gemm build dir for one Gemm.
+
+    Distinct from _emit_gemm_layer_for_cnn (v1.61.5 sequential row-batched
+    fp16) in three ways:
+
+    1. Fabric is `width x batch_size`, NOT `width x 1`. Each fabric ROW
+       is one independent slice, processing one of B inputs at a time.
+       At B=16, 16 slices compute in parallel — one launch covers B
+       inputs instead of ceil(B / batch_n) launches.
+
+    2. Per-PE storage is independent of batch (W + b + x + y, NO
+       batch_n dimension). Means smaller widths fit, and big B doesn't
+       eat into the per-PE SRAM budget.
+
+    3. Driver pool _run sends B distinct rows per call via
+       memcpy_h2d_rowbcast (each fabric row gets its own row of x).
+       N inputs become ceil(N / B) launches instead of ceil(N / batch_n).
+
+    Output layer_dir contains:
+       layout.csl       = copy of layout_batched_gemm.csl (concrete layout)
+       pe_program.csl   = copy of pe_program_batched_gemm.csl
+       weights.npz      = W_padded [M_padded, K] f32, b_padded [M_padded] f32
+       meta.json        = M_real, M_padded, K, width, M_per_pe, batch_size,
+                          dtype=fp16, op=Gemm, kernel_kind=gemm_batched_parallel
+       commands.sh      = cslc with --params + fabric-dims (width+7) x (B+2)
+
+    Always fp16 (the v1.70 path is fp16-only; the f16 throughput win is
+    the entire point).
+    """
+    layer_dir.mkdir(parents=True, exist_ok=True)
+
+    if gemm.in_dim % 2:
+        raise ValueError(
+            f"batched-parallel Gemm requires in_dim={gemm.in_dim} to be even "
+            f"(u32-paired x transfer)"
+        )
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    width, rows_per_pe = _pick_width_batched_parallel_fp16(gemm.out_dim, gemm.in_dim)
+    W_padded, b_padded, m_padded = _pad_gemm(gemm, width)
+
+    _copy_kernel("layout_batched_gemm.csl",   layer_dir / "layout.csl")
+    _copy_kernel("pe_program_batched_gemm.csl", layer_dir / "pe_program.csl")
+    np.savez(layer_dir / "weights.npz", W=W_padded, b=b_padded)
+
+    meta = {
+        "M_real":      gemm.out_dim,
+        "M_padded":    m_padded,
+        "K":           gemm.in_dim,
+        "width":       width,
+        "M_per_pe":    rows_per_pe,
+        "batch_size":  int(batch_size),
+        "dtype":       "fp16",
+        "op":          "Gemm",
+        "kernel_kind": "gemm_batched_parallel",
+    }
+    (layer_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    fabric_w = width + 7
+    fabric_h = batch_size + 2
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"# Auto-generated v1.70 Day 5: wafer-parallel batched Gemm {gemm.name}\n"
+        f"#   M={gemm.out_dim} (padded {m_padded}, width={width}, M_per_pe={rows_per_pe})\n"
+        f"#   K={gemm.in_dim}, batch_size={batch_size} slices on fabric height\n"
+        f"#   Fabric: {fabric_w} x {fabric_h} (width+7 halo, batch_size+2 row halo)\n"
+        "set -eu\n\n"
+        "cslc layout.csl \\\n"
+        f"    --params=batch_size:{batch_size},width:{width},M_per_pe:{rows_per_pe},K:{gemm.in_dim} \\\n"
+        "    --memcpy --channels=1 \\\n"
+        "    --arch=wse2 \\\n"
+        f"    --fabric-dims={fabric_w},{fabric_h} --fabric-offsets=4,1 \\\n"
+        "    -o out\n"
+    )
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+    # Per-call run_layer.py — fp16 fallback identical to gemm_fp16. The
+    # persistent driver pool's _run_gemm_batched_parallel_fp16 is the
+    # real driver under v1.70; this file is a structural placeholder
+    # for the rare case where the pool path isn't active.
+    _emit_run_layer(layer_dir, dtype="fp16")
+
+
+_KERNEL_SESSION_DRIVER = r'''"""Generic kernel session driver — runs inside cs_python.
+
+Mounts ONE SdkRuntime for a given layer_dir and serves multiple
+run requests over JSONL. Used for Gemm/Conv/DwConv/Erf/Softmax
+kernels — anything with a per-call pattern of:
+    [stage weights once] -> N x [memcpy x, launch, memcpy y]
+
+Protocol (one JSON object per line, both directions):
+    request:  {"action": "load", "layer_dir": "..."}
+              {"action": "run",  "x_path": "...", "y_path": "..."}
+              {"action": "exit"}
+    response: {"ok": true, "ready": true, "pid": int}              (after spawn)
+              {"ok": true, "loaded": "...", "kernel_kind": "..."}  (after load)
+              {"ok": true, "cycles_max": int}                      (after run)
+              {"ok": false, "error": "..."}
+
+Each driver process owns ONE SdkRuntime (Simfabric singleton). The
+orchestrator pools one driver per unique layer_dir.
+
+The driver re-uses each layer's existing run_layer.py logic by
+importing it as a module, but factors out the per-call SdkRuntime
+mount/teardown — instead, we mount once via a small adapter and
+call a kernel-specific run_one(x_path, y_path) function on every
+request.
+"""
+from __future__ import annotations
+import importlib.util
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+import numpy as np
+
+os.environ.setdefault("CSL_SUPPRESS_SIMFAB_TRACE", "1")
+from cerebras.sdk.runtime.sdkruntimepybind import (  # type: ignore
+    SdkRuntime, MemcpyDataType, MemcpyOrder,
+)
+
+
+STATE: dict = {}   # holds runner, syms, meta, kernel_kind, layer_dir
+
+
+def _u48(row: np.ndarray) -> int:
+    words = row.view(np.uint16)
+    return int(words[0]) + (int(words[1]) << 16) + (int(words[2]) << 32)
+
+
+def _pack_f16_pairs(arr: np.ndarray) -> np.ndarray:
+    """v1.51.5: cast to f16, view as u32 pairs for MEMCPY_32BIT.
+    SDK 2.10 rejects MEMCPY_16BIT for blocking memcpy — same workaround
+    used by emitter._RUN_LAYER_TEMPLATE_FP16 and the per-bucket f16
+    run_layer.py templates."""
+    f16 = np.ascontiguousarray(arr.astype(np.float16))
+    if f16.size % 2 != 0:
+        raise ValueError(f"f16 buffer length {f16.size} must be even for u32-packed transfer")
+    return f16.view(np.uint32)
+
+
+def _load_gemm(layer_dir: Path) -> dict:
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    width = int(meta["width"])
+    rows_per_pe = int(meta["rows_per_pe"])
+    K = int(meta["K"])
+    M_real = int(meta["M_real"])
+    W = weights["W"].astype(np.float32)
+    b = weights["b"].astype(np.float32)
+    W_shards = W.reshape(width, rows_per_pe, K)
+    W_col_major = np.ascontiguousarray(np.transpose(W_shards, (0, 2, 1))).ravel()
+    b_sharded = b.reshape(width, rows_per_pe).ravel()
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_W = runner.get_id("W"); sym_b = runner.get_id("b")
+        sym_x = runner.get_id("x"); sym_y = runner.get_id("y")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sym_W, W_col_major,
+        0, 0, width, 1, rows_per_pe * K, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_b, b_sharded,
+        0, 0, width, 1, rows_per_pe, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"x": sym_x, "y": sym_y},
+            "meta": meta, "M_real": M_real,
+            "width": width, "rows_per_pe": rows_per_pe, "K": K,
+            "kernel_kind": "gemm"}
+
+
+def _run_gemm(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.61 Fix 1: pipelined per-row dispatch via nonblock memcpys.
+
+    The kernel processes ONE row of activation per launch (gemm.csl
+    constraint — variable N would need an in-launch row-batching kernel
+    rewrite, which is v1.61 Fix 2). With nonblock=True on h2d/d2h, the
+    SDK queues the next row's transfer while the current launch runs,
+    so per-row latency shrinks from sequential (h2d + launch + d2h) to
+    pipelined (~max(launch, h2d, d2h)).
+
+    Caveat: the FINAL d2h MUST be blocking so np.save sees the data.
+    """
+    runner = state["runner"]; syms = state["syms"]
+    width = state["width"]; rows_per_pe = state["rows_per_pe"]
+    K = state["K"]; M_real = state["M_real"]
+    X = np.load(x_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[1] != K:
+        return {"ok": False, "error": f"x shape {X.shape} != (*, {K})"}
+    N = X.shape[0]
+    Y = np.zeros((N, M_real), dtype=np.float32)
+    # Per-row d2h must own its own buffer so concurrent in-flight
+    # transfers don't clobber each other.
+    y_pads = [np.zeros(width * rows_per_pe, dtype=np.float32) for _ in range(N)]
+    for i in range(N):
+        runner.memcpy_h2d_rowbcast(syms["x"], X[i],
+            0, 0, width, 1, K, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True,
+            order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=True)
+        is_last = (i == N - 1)
+        runner.memcpy_d2h(y_pads[i], syms["y"],
+            0, 0, width, 1, rows_per_pe, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT,
+            nonblock=not is_last,
+            order=MemcpyOrder.ROW_MAJOR)
+    for i in range(N):
+        Y[i] = y_pads[i][:M_real]
+    np.save(y_path, Y)
+    return {"ok": True, "N": N, "M_real": M_real}
+
+
+def _load_gemm_fp16(layer_dir: Path) -> dict:
+    """v1.51.5: persistent-pool fp16 sibling of _load_gemm. Same
+    sharding logic, but stages W and b as u32-packed f16 via
+    _pack_f16_pairs (MEMCPY_32BIT). Per-PE counts in f16 must be
+    even — even-divisibility is enforced here so failures surface
+    at session-load time rather than mid-inference."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    width = int(meta["width"])
+    rows_per_pe = int(meta["rows_per_pe"])
+    K = int(meta["K"])
+    M_real = int(meta["M_real"])
+    W_per_pe_f16 = rows_per_pe * K
+    b_per_pe_f16 = rows_per_pe
+    x_per_pe_f16 = K
+    if (W_per_pe_f16 % 2) or (b_per_pe_f16 % 2) or (x_per_pe_f16 % 2):
+        raise ValueError(
+            f"persistent fp16 Gemm requires even per-PE counts: "
+            f"W={W_per_pe_f16} b={b_per_pe_f16} x={x_per_pe_f16}"
+        )
+    W_f32 = weights["W"].astype(np.float32)
+    b_f32 = weights["b"].astype(np.float32)
+    W_shards = W_f32.reshape(width, rows_per_pe, K)
+    W_col_major = np.ascontiguousarray(np.transpose(W_shards, (0, 2, 1))).ravel()
+    W_u32 = _pack_f16_pairs(W_col_major)
+    b_u32 = _pack_f16_pairs(b_f32.reshape(width, rows_per_pe).ravel())
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_W = runner.get_id("W"); sym_b = runner.get_id("b")
+        sym_x = runner.get_id("x"); sym_y = runner.get_id("y")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sym_W, W_u32,
+        0, 0, width, 1, W_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_b, b_u32,
+        0, 0, width, 1, b_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"x": sym_x, "y": sym_y},
+            "meta": meta, "M_real": M_real,
+            "width": width, "rows_per_pe": rows_per_pe, "K": K,
+            "kernel_kind": "gemm_fp16"}
+
+
+def _run_gemm_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.61 Fix 1: pipelined per-row dispatch via nonblock memcpys.
+    See _run_gemm above for the rationale."""
+    runner = state["runner"]; syms = state["syms"]
+    width = state["width"]; rows_per_pe = state["rows_per_pe"]
+    K = state["K"]; M_real = state["M_real"]
+    X = np.load(x_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[1] != K:
+        return {"ok": False, "error": f"x shape {X.shape} != (*, {K})"}
+    N = X.shape[0]
+    Y = np.zeros((N, M_real), dtype=np.float32)
+    # Per-row d2h must own its own buffer so concurrent in-flight
+    # transfers don't clobber each other.
+    y_pads_u32 = [np.zeros((width * rows_per_pe) // 2, dtype=np.uint32) for _ in range(N)]
+    for i in range(N):
+        x_u32 = _pack_f16_pairs(X[i])
+        runner.memcpy_h2d_rowbcast(syms["x"], x_u32,
+            0, 0, width, 1, K // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True,
+            order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=True)
+        is_last = (i == N - 1)
+        runner.memcpy_d2h(y_pads_u32[i], syms["y"],
+            0, 0, width, 1, rows_per_pe // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT,
+            nonblock=not is_last,
+            order=MemcpyOrder.ROW_MAJOR)
+    # Unpack all rows post-loop (last d2h was blocking, all data arrived).
+    for i in range(N):
+        y_padded = y_pads_u32[i].view(np.float16).astype(np.float32)
+        Y[i] = y_padded[:M_real]
+    np.save(y_path, Y)
+    return {"ok": True, "N": N, "M_real": M_real, "dtype": "fp16"}
+
+
+def _load_gemm_batched_fp16(layer_dir: Path) -> dict:
+    """v1.61.5: in-launch row-batched fp16 Gemm. Loads gemm_batched_fp16
+    kernel which processes N input rows per launch (vs gemm_fp16's one
+    row per launch). Same static-W staging as _load_gemm_fp16, just
+    with `batch_n` rows per call.
+
+    Symbol set: W (capital, static), b (static), X (capital, [N*K] f16),
+    Y (capital, [N*M_per_pe] f16). NOTE the capital X/Y — different from
+    _load_gemm_fp16's lowercase x/y."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    width = int(meta["width"])
+    rows_per_pe = int(meta["rows_per_pe"])
+    K = int(meta["K"])
+    M_real = int(meta["M_real"])
+    batch_n = int(meta["batch_n"])
+    W_per_pe_f16 = rows_per_pe * K
+    b_per_pe_f16 = rows_per_pe
+    X_per_pe_f16 = batch_n * K           # batched X buffer per PE
+    Y_per_pe_f16 = batch_n * rows_per_pe # batched Y buffer per PE
+    for n_, c_ in (("W", W_per_pe_f16), ("b", b_per_pe_f16),
+                   ("X", X_per_pe_f16), ("Y", Y_per_pe_f16)):
+        if c_ % 2:
+            raise ValueError(
+                f"persistent batched-fp16 Gemm requires {n_}={c_} to be even"
+            )
+    W_f32 = weights["W"].astype(np.float32)
+    b_f32 = weights["b"].astype(np.float32)
+    W_shards = W_f32.reshape(width, rows_per_pe, K)
+    W_col_major = np.ascontiguousarray(np.transpose(W_shards, (0, 2, 1))).ravel()
+    W_u32 = _pack_f16_pairs(W_col_major)
+    b_u32 = _pack_f16_pairs(b_f32.reshape(width, rows_per_pe).ravel())
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_W = runner.get_id("W"); sym_b = runner.get_id("b")
+        sym_X = runner.get_id("X"); sym_Y = runner.get_id("Y")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sym_W, W_u32,
+        0, 0, width, 1, W_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_b, b_u32,
+        0, 0, width, 1, b_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"X": sym_X, "Y": sym_Y},
+            "meta": meta, "M_real": M_real,
+            "width": width, "rows_per_pe": rows_per_pe, "K": K,
+            "batch_n": batch_n,
+            "kernel_kind": "gemm_batched_fp16"}
+
+
+def _run_gemm_batched_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.61.5: send up to batch_n rows in ONE memcpy + ONE launch.
+
+    Input rows beyond batch_n are chunked into ceil(N / batch_n)
+    launches; the final chunk is zero-padded to batch_n if N is not
+    a multiple. Each chunk's d2h uses nonblock=True except the last
+    one (Fix 1 nonblock pipelining stacks here too)."""
+    runner = state["runner"]; syms = state["syms"]
+    width = state["width"]; rows_per_pe = state["rows_per_pe"]
+    K = state["K"]; M_real = state["M_real"]
+    batch_n = state["batch_n"]
+    X = np.load(x_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[1] != K:
+        return {"ok": False, "error": f"x shape {X.shape} != (*, {K})"}
+    N_total = X.shape[0]
+    Y = np.zeros((N_total, M_real), dtype=np.float32)
+
+    # Round up to multiple of batch_n by zero-padding the trailing chunk.
+    n_chunks = (N_total + batch_n - 1) // batch_n
+    Y_pads_u32 = [
+        np.zeros((width * batch_n * rows_per_pe) // 2, dtype=np.uint32)
+        for _ in range(n_chunks)
+    ]
+    for c in range(n_chunks):
+        c0 = c * batch_n
+        c1 = min(c0 + batch_n, N_total)
+        chunk_rows = c1 - c0
+        # Pad to batch_n if last chunk is short — kernel always processes
+        # batch_n rows; we slice the valid prefix on read-back.
+        if chunk_rows < batch_n:
+            X_chunk = np.zeros((batch_n, K), dtype=np.float32)
+            X_chunk[:chunk_rows] = X[c0:c1]
+        else:
+            X_chunk = X[c0:c1]
+        X_u32 = _pack_f16_pairs(X_chunk.ravel())
+        # X is rowbcast across all PEs (each PE sees the full batch).
+        runner.memcpy_h2d_rowbcast(syms["X"], X_u32,
+            0, 0, width, 1, (batch_n * K) // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True,
+            order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=True)
+        is_last_chunk = (c == n_chunks - 1)
+        runner.memcpy_d2h(Y_pads_u32[c], syms["Y"],
+            0, 0, width, 1, (batch_n * rows_per_pe) // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT,
+            nonblock=not is_last_chunk,
+            order=MemcpyOrder.ROW_MAJOR)
+    # Unpack all chunks post-loop (last d2h was blocking).
+    for c in range(n_chunks):
+        c0 = c * batch_n
+        c1 = min(c0 + batch_n, N_total)
+        chunk_rows = c1 - c0
+        # Per-PE Y is [batch_n, rows_per_pe]; PEs stack as [width, batch_n, rows_per_pe].
+        Y_per_pe = (Y_pads_u32[c].view(np.float16)
+                                  .astype(np.float32)
+                                  .reshape(width, batch_n, rows_per_pe))
+        # Reassemble across PEs to [batch_n, M_padded] then trim to M_real.
+        Y_chunk_full = Y_per_pe.transpose(1, 0, 2).reshape(batch_n, width * rows_per_pe)
+        Y[c0:c1] = Y_chunk_full[:chunk_rows, :M_real]
+    np.save(y_path, Y)
+    return {"ok": True, "N": N_total, "M_real": M_real,
+            "batch_n": batch_n, "n_chunks": n_chunks, "dtype": "fp16"}
+
+
+def _load_gemm_batched_parallel_fp16(layer_dir: Path) -> dict:
+    """v1.70 Day 5d: wafer-parallel batched Gemm. Loads pe_program_batched_gemm
+    kernel which lays B slices across fabric rows. ONE launch processes B
+    distinct rows of X in parallel (one per slice). N inputs become
+    ceil(N / B) launches; per-PE storage is INDEPENDENT of B (slices live
+    on different rows, not in a per-PE batch dimension).
+
+    Symbol set: W (static, M_per_pe*K f16 per PE), b (static, M_per_pe f16),
+    x (per-call, K f16 broadcast per row), y (per-call, M_per_pe f16 per PE).
+    Lowercase x/y — distinct from the v1.61.5 gemm_batched_fp16's
+    capital X/Y."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    width      = int(meta["width"])
+    M_per_pe   = int(meta["M_per_pe"])
+    K          = int(meta["K"])
+    M_real     = int(meta["M_real"])
+    batch_size = int(meta["batch_size"])
+    W_per_pe_f16 = M_per_pe * K
+    b_per_pe_f16 = M_per_pe
+    x_per_pe_f16 = K               # x is broadcast across PEs in a row
+    y_per_pe_f16 = M_per_pe
+    for n_, c_ in (("W", W_per_pe_f16), ("b", b_per_pe_f16),
+                   ("x", x_per_pe_f16), ("y", y_per_pe_f16)):
+        if c_ % 2:
+            raise ValueError(
+                f"persistent batched-parallel Gemm requires {n_}={c_} to be even"
+            )
+    W_f32 = weights["W"].astype(np.float32)
+    b_f32 = weights["b"].astype(np.float32)
+    W_shards = W_f32.reshape(width, M_per_pe, K)
+    W_col_major = np.ascontiguousarray(np.transpose(W_shards, (0, 2, 1)))
+    # Replicate across batch_size rows of the fabric: every slice gets the
+    # same per-PE W shard. Layout: [batch_size, width, K, M_per_pe].
+    W_replicated = np.broadcast_to(
+        W_col_major[None, :, :, :],
+        (batch_size, width, K, M_per_pe),
+    ).copy()
+    W_u32 = _pack_f16_pairs(W_replicated.ravel())
+    b_shards = b_f32.reshape(width, M_per_pe)
+    b_replicated = np.broadcast_to(
+        b_shards[None, :, :],
+        (batch_size, width, M_per_pe),
+    ).copy()
+    b_u32 = _pack_f16_pairs(b_replicated.ravel())
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_W = runner.get_id("W"); sym_b = runner.get_id("b")
+        sym_x = runner.get_id("x"); sym_y = runner.get_id("y")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sym_W, W_u32,
+        0, 0, width, batch_size, W_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sym_b, b_u32,
+        0, 0, width, batch_size, b_per_pe_f16 // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"x": sym_x, "y": sym_y},
+            "meta": meta, "M_real": M_real,
+            "width": width, "M_per_pe": M_per_pe, "K": K,
+            "batch_size": batch_size,
+            "kernel_kind": "gemm_batched_parallel"}
+
+
+def _run_gemm_batched_parallel_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.70 Day 5d: drive a wafer-parallel batched Gemm. N input rows are
+    chunked into ceil(N / batch_size) launches; each launch sends B
+    distinct rows via memcpy_h2d_rowbcast (one row per fabric row /
+    slice) and reads back B*width*M_per_pe outputs."""
+    runner = state["runner"]; syms = state["syms"]
+    width    = state["width"]; M_per_pe = state["M_per_pe"]
+    K        = state["K"];     M_real   = state["M_real"]
+    B        = state["batch_size"]
+    X = np.load(x_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[1] != K:
+        return {"ok": False, "error": f"x shape {X.shape} != (*, {K})"}
+    N_total = X.shape[0]
+    Y = np.zeros((N_total, M_real), dtype=np.float32)
+
+    n_chunks = (N_total + B - 1) // B
+    Y_pads_u32 = [
+        np.zeros((width * B * M_per_pe) // 2, dtype=np.uint32)
+        for _ in range(n_chunks)
+    ]
+    for c in range(n_chunks):
+        c0 = c * B
+        c1 = min(c0 + B, N_total)
+        chunk_rows = c1 - c0
+        if chunk_rows < B:
+            X_chunk = np.zeros((B, K), dtype=np.float32)
+            X_chunk[:chunk_rows] = X[c0:c1]
+        else:
+            X_chunk = X[c0:c1]
+        X_u32 = _pack_f16_pairs(X_chunk.ravel())
+        # rowbcast: each fabric ROW (Py) gets one row of X[K]; that row is
+        # broadcast across the width PEs in that row. B rows total -> B
+        # slices get B different inputs in ONE launch. THIS is what the
+        # v1.61.5 path could not do.
+        runner.memcpy_h2d_rowbcast(syms["x"], X_u32,
+            0, 0, width, B, K // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True,
+            order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=True)
+        is_last_chunk = (c == n_chunks - 1)
+        runner.memcpy_d2h(Y_pads_u32[c], syms["y"],
+            0, 0, width, B, M_per_pe // 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT,
+            nonblock=not is_last_chunk,
+            order=MemcpyOrder.ROW_MAJOR)
+    for c in range(n_chunks):
+        c0 = c * B
+        c1 = min(c0 + B, N_total)
+        chunk_rows = c1 - c0
+        # ROW_MAJOR layout means data is [Py, Px, elem_per_PE]; reshape
+        # accordingly: [B, width, M_per_pe], then reassemble to [B, M].
+        Y_per_pe = (Y_pads_u32[c].view(np.float16)
+                                  .astype(np.float32)
+                                  .reshape(B, width, M_per_pe))
+        Y_chunk_full = Y_per_pe.reshape(B, width * M_per_pe)
+        Y[c0:c1] = Y_chunk_full[:chunk_rows, :M_real]
+    np.save(y_path, Y)
+    return {"ok": True, "N": N_total, "M_real": M_real,
+            "batch_size": B, "n_chunks": n_chunks, "dtype": "fp16"}
+
+
+def _load_summa_rect_fp16(layer_dir: Path) -> dict:
+    """v1.62 Day 5: rect-SUMMA Gemm loader. Stages A=W (static weight)
+    at session warmup; B=X^T is per-call.
+
+    Per-PE storage at load: A_tile [Mt*Kt] f16. B + C are pre-allocated
+    by the kernel; B gets memcpy'd on each call. b (bias) is kept on the
+    host and added after the matmul in _run.
+
+    Symbol set: A, B, C (all caps — distinct from v1.70's lowercase x/y).
+    Same as v1.60 square SUMMA's symbol convention."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    P_row = int(meta["P_row"]); P_col = int(meta["P_col"])
+    Mt = int(meta["Mt"]); Kt = int(meta["Kt"]); Nt = int(meta["Nt"])
+    K_full = int(meta["K_full"])
+    M = int(meta["M"]); K = int(meta["K"]); N = int(meta["N"])
+    M_real = int(meta.get("M_real", M))
+    K_real = int(meta.get("K_real", K))
+
+    for n_, c_ in (("Mt*Kt", Mt * Kt), ("K_full*Nt", K_full * Nt),
+                   ("Mt*Nt", Mt * Nt)):
+        if c_ % 2:
+            raise ValueError(
+                f"persistent summa-rect requires {n_}={c_} to be even"
+            )
+
+    W_f32 = weights["W"].astype(np.float32)  # [M, K] padded
+    b_f32 = weights["b"].astype(np.float32)  # [M] padded
+    if W_f32.shape != (M, K):
+        raise ValueError(
+            f"summa-rect weights.npz W shape {W_f32.shape} != ({M}, {K})"
+        )
+
+    # Cliff distribute A=W: PE(Px, Py) = A[Py*Mt:..., Px*Kt:...] col-major.
+    A1 = W_f32.reshape(P_row, Mt, P_col, Kt).transpose(0, 2, 3, 1).reshape(
+        P_row, P_col, Mt * Kt)
+    A_packed = _pack_f16_pairs(A1.ravel())
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sA = runner.get_id("A"); sB = runner.get_id("B"); sC = runner.get_id("C")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sA, A_packed,
+        0, 0, P_col, P_row, (Mt * Kt) // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"A": sA, "B": sB, "C": sC},
+            "meta": meta,
+            "P_row": P_row, "P_col": P_col,
+            "Mt": Mt, "Kt": Kt, "Nt": Nt, "K_full": K_full,
+            "M": M, "K": K, "N": N,
+            "M_real": M_real, "K_real": K_real,
+            "b": b_f32,
+            "kernel_kind": "summa_rect"}
+
+
+def _run_summa_rect_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.62 Day 5: per-call rect-SUMMA. Stage B=X^T, launch, read C, bias.
+
+    Input x: [batch, K_real] activation. We pad to (N, K) if needed,
+    transpose for B's [K, N] shape, cliff-distribute, stage. After
+    launch, reassemble C [M, N], add bias broadcast across N, transpose
+    to y [N, M_real]."""
+    runner = state["runner"]; syms = state["syms"]
+    P_row = state["P_row"]; P_col = state["P_col"]
+    Mt = state["Mt"]; Kt = state["Kt"]; Nt = state["Nt"]
+    K_full = state["K_full"]
+    M = state["M"]; K = state["K"]; N = state["N"]
+    M_real = state["M_real"]; K_real = state["K_real"]
+    b = state["b"]
+
+    X = np.load(x_path).astype(np.float32)
+    if X.ndim != 2 or X.shape[0] != N or X.shape[1] != K_real:
+        return {"ok": False,
+                "error": f"x shape {X.shape} != (N={N}, K_real={K_real})"}
+    if K_real < K:
+        X_padded = np.zeros((N, K), dtype=np.float32)
+        X_padded[:, :K_real] = X
+        X = X_padded
+
+    # B = X^T [K_full, N]. PE(Px, Py) holds B[:, Px*Nt:(Px+1)*Nt] full-K row-major.
+    B_mat = X.T.astype(np.float32)
+    B_per_px = B_mat.reshape(K_full, P_col, Nt).transpose(1, 0, 2).reshape(
+        P_col, K_full * Nt)
+    B_replicated = np.broadcast_to(
+        B_per_px[None, :, :], (P_row, P_col, K_full * Nt)).copy()
+    B_packed = _pack_f16_pairs(B_replicated.ravel())
+
+    runner.memcpy_h2d(syms["B"], B_packed,
+        0, 0, P_col, P_row, (K_full * Nt) // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=True,
+        order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=True)
+
+    C_u32 = np.zeros(P_row * P_col * (Mt * Nt) // 2, dtype=np.uint32)
+    runner.memcpy_d2h(C_u32, syms["C"],
+        0, 0, P_col, P_row, (Mt * Nt) // 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False,
+        order=MemcpyOrder.ROW_MAJOR)
+
+    C_f16 = C_u32.view(np.float16).astype(np.float32)
+    C3 = C_f16.reshape((P_row, P_col, Nt, Mt))
+    C  = C3.transpose(0, 3, 1, 2).reshape(M, N) + b[:, None]
+    y = C.T[:, :M_real].astype(np.float32)
+    np.save(y_path, y)
+    return {"ok": True, "M_real": M_real, "K_real": K_real, "N": N,
+            "dtype": "fp16"}
+
+
+def _load_fused_mlp_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 4: fused MLP block loader. Stages W1, b1, W2, b2 at
+    session warmup; x is per-call. Each PE owns row-shard of W1 (size
+    [M_per_pe, in_dim] col-major) and W2 ([M2_per_pe, inter_dim] col-
+    major), plus b1/b2 slices.
+
+    Symbol set: W1, b1, W2, b2 (static), x (per-call rowbcast input),
+    y2 (per-call per-PE slice output)."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    in_dim    = int(meta["in_dim"])
+    inter_dim = int(meta["inter_dim"])
+    out_dim   = int(meta["out_dim"])
+    M_per_pe  = int(meta["M_per_pe"])
+    M2_per_pe = int(meta["M2_per_pe"])
+    width     = int(meta["width"])
+
+    W1 = weights["W1"].astype(np.float32)  # [inter_dim, in_dim]
+    b1 = weights["b1"].astype(np.float32)  # [inter_dim]
+    W2 = weights["W2"].astype(np.float32)  # [out_dim, inter_dim]
+    b2 = weights["b2"].astype(np.float32)  # [out_dim]
+    if W1.shape != (inter_dim, in_dim):
+        raise ValueError(f"W1 shape {W1.shape} != ({inter_dim}, {in_dim})")
+    if W2.shape != (out_dim, inter_dim):
+        raise ValueError(f"W2 shape {W2.shape} != ({out_dim}, {inter_dim})")
+
+    # === Shard W1: PE Px owns rows [Px*M_per_pe, (Px+1)*M_per_pe).
+    # Stored col-major Mt × K. Layout in host buffer: (width, M_per_pe*in_dim).
+    W1_shards = W1.reshape(width, M_per_pe, in_dim)
+    W1_col = np.ascontiguousarray(W1_shards.transpose(0, 2, 1)).reshape(
+        width, M_per_pe * in_dim)
+    W1_packed = _pack_f16_pairs(W1_col.ravel())
+
+    # === Shard W2: PE Px owns rows [Px*M2_per_pe, (Px+1)*M2_per_pe).
+    W2_shards = W2.reshape(width, M2_per_pe, inter_dim)
+    W2_col = np.ascontiguousarray(W2_shards.transpose(0, 2, 1)).reshape(
+        width, M2_per_pe * inter_dim)
+    W2_packed = _pack_f16_pairs(W2_col.ravel())
+
+    b1_shards = b1.reshape(width, M_per_pe)
+    b1_packed = _pack_f16_pairs(b1_shards.ravel())
+    b2_shards = b2.reshape(width, M2_per_pe)
+    b2_packed = _pack_f16_pairs(b2_shards.ravel())
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sW1 = runner.get_id("W1"); sb1 = runner.get_id("b1")
+        sW2 = runner.get_id("W2"); sb2 = runner.get_id("b2")
+        sx  = runner.get_id("x");  sy2 = runner.get_id("y2")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sW1, W1_packed, 0, 0, width, 1, (M_per_pe * in_dim) // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sb1, b1_packed, 0, 0, width, 1, M_per_pe // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sW2, W2_packed, 0, 0, width, 1, (M2_per_pe * inter_dim) // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sb2, b2_packed, 0, 0, width, 1, M2_per_pe // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"x": sx, "y2": sy2},
+            "meta": meta,
+            "in_dim": in_dim, "inter_dim": inter_dim, "out_dim": out_dim,
+            "M_per_pe": M_per_pe, "M2_per_pe": M2_per_pe, "width": width,
+            "kernel_kind": "fused_mlp"}
+
+
+def _load_fused_mlp_2d_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 16-6: 2D-grid fused MLP pool loader.
+
+    Stages per-PE weight tiles for W1, W2, b1, b2 at session warmup.
+    Each PE (r=Py, c=Px) holds:
+      W1[r, c] = W1_full[r*H_per_pe:(r+1)*H_per_pe, c*I_per_pe:(c+1)*I_per_pe] (row-major)
+      W2[r, c] = W2_full[c*I_per_pe:(c+1)*I_per_pe, r*H_per_pe:(r+1)*H_per_pe] (row-major)
+      b1_slice = b1_full[c*I_per_pe:(c+1)*I_per_pe]  (col-shared)
+      b2_slice = b2_full[r*H_per_pe:(r+1)*H_per_pe]  (row-shared)
+
+    Per-call: x[B, in_dim] sliced into x_tile[P_row, P_col, B, H_per_pe]
+    (row-shared); y read back as y_tile, col=0 only, concatenated.
+    """
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    weights = np.load(layer_dir / "weights.npz")
+    in_dim    = int(meta["in_dim"])
+    inter_dim = int(meta["inter_dim"])
+    out_dim   = int(meta["out_dim"])
+    B         = int(meta["B"])
+    P_row     = int(meta["P_row"])
+    P_col     = int(meta["P_col"])
+    H_per_pe  = int(meta["H_per_pe"])
+    I_per_pe  = int(meta["I_per_pe"])
+
+    W1 = weights["W1"].astype(np.float32)  # [inter_dim, in_dim]
+    b1 = weights["b1"].astype(np.float32)  # [inter_dim]
+    W2 = weights["W2"].astype(np.float32)  # [out_dim, inter_dim]
+    b2 = weights["b2"].astype(np.float32)  # [out_dim]
+    # 2D kernel's W1 is conceptually [H, I] (== W1_full.T in nn.Linear
+    # convention where W is [out, in]). We carry the canonical
+    # convention W1: [inter_dim, in_dim] from PyTorch export, but the
+    # kernel reads W1[H_per_pe, I_per_pe] row-major. The transpose
+    # happens at the tile-extraction step: tile = W1_full.T slice.
+    W1_HI = W1.T  # [in_dim, inter_dim]   == W1_full[H, I]
+    W2_IH = W2.T  # [inter_dim, out_dim]  == W2_full[I, H]
+    if W1_HI.shape != (in_dim, inter_dim):
+        raise ValueError(f"W1.T shape {W1_HI.shape} != ({in_dim}, {inter_dim})")
+    if W2_IH.shape != (inter_dim, out_dim):
+        raise ValueError(f"W2.T shape {W2_IH.shape} != ({inter_dim}, {out_dim})")
+
+    # Shard into per-PE tiles. memcpy_h2d distributes tiles in
+    # ROW_MAJOR with (width=P_col, height=P_row): index = r*P_col + c.
+    W1_tile = np.zeros((P_row, P_col, H_per_pe, I_per_pe), dtype=np.float16)
+    W2_tile = np.zeros((P_row, P_col, I_per_pe, H_per_pe), dtype=np.float16)
+    b1_tile = np.zeros((P_row, P_col, I_per_pe), dtype=np.float16)
+    b2_tile = np.zeros((P_row, P_col, H_per_pe), dtype=np.float16)
+    for r in range(P_row):
+        for c in range(P_col):
+            W1_tile[r, c] = W1_HI[r*H_per_pe:(r+1)*H_per_pe,
+                                    c*I_per_pe:(c+1)*I_per_pe]
+            W2_tile[r, c] = W2_IH[c*I_per_pe:(c+1)*I_per_pe,
+                                    r*H_per_pe:(r+1)*H_per_pe]
+            b1_tile[r, c] = b1[c*I_per_pe:(c+1)*I_per_pe]
+            b2_tile[r, c] = b2[r*H_per_pe:(r+1)*H_per_pe]
+
+    n_pe = P_row * P_col
+    W1_u32 = _pack_f16_pairs(W1_tile.reshape(n_pe, -1).ravel())
+    W2_u32 = _pack_f16_pairs(W2_tile.reshape(n_pe, -1).ravel())
+    b1_u32 = _pack_f16_pairs(b1_tile.reshape(n_pe, -1).ravel())
+    b2_u32 = _pack_f16_pairs(b2_tile.reshape(n_pe, -1).ravel())
+
+    W1_elems = (H_per_pe * I_per_pe) // 2
+    W2_elems = (I_per_pe * H_per_pe) // 2
+    b1_elems = I_per_pe // 2
+    b2_elems = H_per_pe // 2
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sW1 = runner.get_id("W1"); sb1 = runner.get_id("b1")
+        sW2 = runner.get_id("W2"); sb2 = runner.get_id("b2")
+        sx  = runner.get_id("x");  sy  = runner.get_id("y")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+
+    runner.memcpy_h2d(sW1, W1_u32, 0, 0, P_col, P_row, W1_elems,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sW2, W2_u32, 0, 0, P_col, P_row, W2_elems,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sb1, b1_u32, 0, 0, P_col, P_row, b1_elems,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(sb2, b2_u32, 0, 0, P_col, P_row, b2_elems,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+
+    return {"runner": runner,
+            "syms": {"x": sx, "y": sy},
+            "meta": meta,
+            "in_dim": in_dim, "inter_dim": inter_dim, "out_dim": out_dim,
+            "B": B, "P_row": P_row, "P_col": P_col,
+            "H_per_pe": H_per_pe, "I_per_pe": I_per_pe,
+            "kernel_kind": "fused_mlp_2d"}
+
+
+def _run_fused_mlp_2d_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 16-6: per-call drive for the 2D-grid fused MLP.
+
+    Input file: x of shape (B, in_dim) or (in_dim,). If less than B
+    rows are provided, the rest are padded with zeros and trimmed on
+    the output side.
+    Output: y of shape (B_used, out_dim) — same row count as input.
+    """
+    runner = state["runner"]; syms = state["syms"]
+    in_dim    = state["in_dim"]
+    out_dim   = state["out_dim"]
+    B         = state["B"]
+    P_row     = state["P_row"]
+    P_col     = state["P_col"]
+    H_per_pe  = state["H_per_pe"]
+    I_per_pe  = state["I_per_pe"]
+    n_pe = P_row * P_col
+
+    X = np.load(x_path).astype(np.float32)
+    if X.ndim == 1:
+        X = X.reshape(1, in_dim)
+    if X.ndim != 2 or X.shape[1] != in_dim:
+        return {"ok": False, "error": f"x shape {X.shape} != (B, {in_dim})"}
+    B_in = X.shape[0]
+    if B_in > B:
+        return {"ok": False, "error": f"x rows {B_in} > compiled B={B}; caller must chunk"}
+    if B_in < B:
+        pad = np.zeros((B - B_in, in_dim), dtype=np.float32)
+        X = np.concatenate([X, pad], axis=0)
+
+    # Tile x: every PE in row r has x[:, r*H_per:(r+1)*H_per].
+    x_tile = np.zeros((P_row, P_col, B, H_per_pe), dtype=np.float16)
+    for r in range(P_row):
+        slc = X[:, r*H_per_pe:(r+1)*H_per_pe].astype(np.float16)
+        for c in range(P_col):
+            x_tile[r, c] = slc
+
+    x_u32 = _pack_f16_pairs(x_tile.reshape(n_pe, -1).ravel())
+    x_elems = (B * H_per_pe) // 2
+    runner.memcpy_h2d(syms["x"], x_u32, 0, 0, P_col, P_row, x_elems,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+
+    y_elems = (B * H_per_pe) // 2
+    y_buf = np.zeros(n_pe * y_elems, dtype=np.uint32)
+    runner.memcpy_d2h(y_buf, syms["y"], 0, 0, P_col, P_row, y_elems,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+
+    # y is row-replicated: every PE in row r has the same y_tile[r,:,B,H_per].
+    # Take col=0 only, concatenate across rows.
+    y_tile = y_buf.view(np.float16).reshape(P_row, P_col, B, H_per_pe)
+    y_full = np.concatenate([y_tile[r, 0] for r in range(P_row)],
+                              axis=1).astype(np.float32)
+    # Trim padding rows
+    np.save(y_path, y_full[:B_in])
+    return {"ok": True, "in_dim": in_dim, "out_dim": out_dim,
+            "B": B, "B_used": B_in, "dtype": "fp16"}
+
+
+def _run_fused_mlp_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 4: per-call drive. Stage x (replicated via rowbcast),
+    launch, read back per-PE y2 slices, concatenate to [out_dim]."""
+    runner = state["runner"]; syms = state["syms"]
+    in_dim    = state["in_dim"]
+    out_dim   = state["out_dim"]
+    M2_per_pe = state["M2_per_pe"]
+    width     = state["width"]
+
+    X = np.load(x_path).astype(np.float32)
+    # Accept either 1D (batch=1 implicit) [in_dim] or 2D [1, in_dim].
+    if X.ndim == 2 and X.shape == (1, in_dim):
+        X = X.reshape(in_dim)
+    if X.ndim != 1 or X.shape[0] != in_dim:
+        return {"ok": False, "error": f"x shape {X.shape} != ({in_dim},) or (1, {in_dim})"}
+
+    x_packed = _pack_f16_pairs(X.ravel())
+    runner.memcpy_h2d_rowbcast(syms["x"], x_packed, 0, 0, width, 1, in_dim // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=True, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=True)
+
+    y2_u32 = np.zeros(width * (M2_per_pe // 2), dtype=np.uint32)
+    runner.memcpy_d2h(y2_u32, syms["y2"], 0, 0, width, 1, M2_per_pe // 2,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    # Reassemble: each PE contributes M2_per_pe of y2. Concatenate to out_dim.
+    y2 = y2_u32.view(np.float16).astype(np.float32).reshape(width, M2_per_pe).ravel()
+    np.save(y_path, y2[:out_dim])
+    return {"ok": True, "in_dim": in_dim, "out_dim": out_dim, "dtype": "fp16"}
+
+
+def _load_unary(layer_dir: Path, kind: str) -> dict:
+    """Loader for elementwise on-PE kernels with sym set {x, y, tsc_*}.
+    Used by Erf (v1.33) and Softmax (v1.35). Both have no per-call
+    weights to stage — kernel constants are baked in at compile time
+    via @constants([D]f32, ...).
+    """
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_x = runner.get_id("x"); sym_y = runner.get_id("y")
+        sym_ts = runner.get_id("tsc_start"); sym_te = runner.get_id("tsc_end")
+        runner.load(); runner.run()
+    finally:
+        os.chdir(cwd)
+    return {"runner": runner,
+            "syms": {"x": sym_x, "y": sym_y,
+                     "tsc_start": sym_ts, "tsc_end": sym_te},
+            "meta": meta, "N": N, "D": D, "kernel_kind": kind}
+
+
+def _run_unary(state: dict, x_path: Path, y_path: Path) -> dict:
+    runner = state["runner"]; syms = state["syms"]
+    N = state["N"]; D = state["D"]
+    x = np.load(x_path).astype(np.float32)
+    if x.shape != (N, D):
+        return {"ok": False, "error": f"x shape {x.shape} != ({N}, {D})"}
+    runner.memcpy_h2d(syms["x"], x.ravel(), 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_buf = np.zeros(N * D, dtype=np.float32)
+    runner.memcpy_d2h(y_buf, syms["y"], 0, 0, N, 1, D, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    np.save(y_path, y_buf.reshape(N, D))
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(y_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    return {"ok": True, "N": N, "D": D,
+            "cycles_max": int(elapsed.max()),
+            "cycles_mean": float(elapsed.mean())}
+
+
+def _run_unary_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.51.5: fp16 sibling of _run_unary. The kernel symbol set is
+    identical ({x, y, tsc_*}); only the host pack/unpack is different.
+    Used for both Erf (erf_f16.csl) and Softmax (softmax_f16.csl) under
+    --dtype fp16."""
+    runner = state["runner"]; syms = state["syms"]
+    N = state["N"]; D = state["D"]
+    x = np.load(x_path).astype(np.float32)
+    if x.shape != (N, D):
+        return {"ok": False, "error": f"x shape {x.shape} != ({N}, {D})"}
+    if D % 2:
+        return {"ok": False, "error": f"D={D} must be even for f16 u32-packed transfer"}
+    elems_per_pe_u32 = D // 2
+    x_u32 = _pack_f16_pairs(x.ravel())
+    runner.memcpy_h2d(syms["x"], x_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, syms["y"], 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(y_path, y_f16)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(y_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    return {"ok": True, "N": N, "D": D,
+            "cycles_max": int(elapsed.max()),
+            "cycles_mean": float(elapsed.mean()),
+            "dtype": "fp16"}
+
+
+def _load_gather_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 13: pool loader for on-PE embedding-lookup Gather.
+    Stages the embedding table once at load; per-call only stages the
+    [N] u32 indices array."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    V = int(meta["V"]); D = int(meta["D"]); N = int(meta["kernel_N"])
+    if (V * D) % 2 or (N * D) % 2:
+        raise ValueError(f"V*D and N*D must be even for f16 u32-packed transfer")
+    weights_path = layer_dir / "weights.npz"
+    if not weights_path.exists():
+        weights_path = layer_dir.parent / "weights.npz"
+    weights = np.load(weights_path)
+    data_f16 = weights["data"].astype(np.float16).reshape(V, D)
+    data_u32 = _pack_f16_pairs(data_f16.ravel())
+    elems_data_u32 = (V * D) // 2
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_data = runner.get_id("data")
+        sym_idx  = runner.get_id("indices")
+        sym_y    = runner.get_id("y")
+        sym_ts   = runner.get_id("tsc_start")
+        sym_te   = runner.get_id("tsc_end")
+        runner.load(); runner.run()
+        runner.memcpy_h2d(sym_data, data_u32, 0, 0, 1, 1, elems_data_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    finally:
+        os.chdir(cwd)
+    return {"runner": runner,
+            "syms": {"data": sym_data, "indices": sym_idx, "y": sym_y,
+                     "tsc_start": sym_ts, "tsc_end": sym_te},
+            "meta": meta, "V": V, "D": D, "N": N, "kernel_kind": "gather_fp16"}
+
+
+def _run_gather_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 13: per-call run for Gather. Expects input file to be a
+    [N] u32 (or castable) index buffer; writes [N, D] f32 output (cast
+    from f16). If the caller supplies fewer than N indices, pads with
+    zeros; more than N indices truncates (orchestrator chunks larger
+    inputs into N-sized tiles).
+    """
+    runner = state["runner"]; syms = state["syms"]
+    V = state["V"]; D = state["D"]; N = state["N"]
+    elems_y_u32 = (N * D) // 2
+    indices = np.load(x_path).ravel()
+    indices = indices.astype(np.uint32, copy=False)
+    if indices.size != N:
+        if indices.size < N:
+            pad = np.zeros(N - indices.size, dtype=np.uint32)
+            indices = np.concatenate([indices, pad])
+        else:
+            return {"ok": False, "error": f"indices.size {indices.size} > kernel N={N}; orchestrator must tile"}
+    runner.memcpy_h2d(syms["indices"], indices, 0, 0, 1, 1, N, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(elems_y_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, syms["y"], 0, 0, 1, 1, elems_y_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((1, 2), dtype=np.uint32)
+    tsc_e = np.zeros((1, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, 1, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, 1, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    y_f16 = y_u32.view(np.float16).reshape(N, D)
+    np.save(y_path, y_f16.astype(np.float32))
+    elapsed = _u48(tsc_e[0]) - _u48(tsc_s[0])
+    np.savez(y_path.with_suffix(".tsc.npz"),
+             tsc_start=np.array([_u48(tsc_s[0])], dtype=np.int64),
+             tsc_end=np.array([_u48(tsc_e[0])], dtype=np.int64),
+             elapsed=np.array([elapsed], dtype=np.int64))
+    return {"ok": True, "V": V, "D": D, "N": N,
+            "cycles_max": int(elapsed), "dtype": "fp16"}
+
+
+def _load_gather_multi_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 18 #3 Phase 2-N: pool loader for the multi-PE row-shard
+    embedding-lookup Gather. Stages the embedding table sharded along
+    the vocab axis across P_col PEs at session warmup; per-call only
+    broadcasts the [N] u32 indices array."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    V = int(meta["V"]); D = int(meta["D"]); N = int(meta["kernel_N"])
+    P_col = int(meta["P_col"]); V_per_pe = int(meta["V_per_pe"])
+    if V_per_pe * P_col < V:
+        raise ValueError(f"V_per_pe*P_col={V_per_pe*P_col} < V={V}")
+    if (V_per_pe * D) % 2 or (N * D) % 2:
+        raise ValueError(f"V_per_pe*D and N*D must be even for f16 u32-packed transfer")
+    weights_path = layer_dir / "weights.npz"
+    if not weights_path.exists():
+        weights_path = layer_dir.parent / "weights.npz"
+    weights = np.load(weights_path)
+    data_f16 = weights["data"].astype(np.float16).reshape(V, D)
+    # Shard along vocab axis. Pad with zeros if V < V_per_pe * P_col so
+    # every PE receives exactly V_per_pe rows.
+    if V_per_pe * P_col > V:
+        pad = np.zeros((V_per_pe * P_col - V, D), dtype=np.float16)
+        data_f16 = np.concatenate([data_f16, pad], axis=0)
+    data_sharded = data_f16.reshape(P_col, V_per_pe, D)
+    data_u32 = _pack_f16_pairs(data_sharded.ravel())
+    elems_per_pe_u32 = (V_per_pe * D) // 2
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_data = runner.get_id("data")
+        sym_idx  = runner.get_id("indices")
+        sym_y    = runner.get_id("y")
+        sym_ts   = runner.get_id("tsc_start")
+        sym_te   = runner.get_id("tsc_end")
+        runner.load(); runner.run()
+        runner.memcpy_h2d(sym_data, data_u32, 0, 0, P_col, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    finally:
+        os.chdir(cwd)
+    return {"runner": runner,
+            "syms": {"data": sym_data, "indices": sym_idx, "y": sym_y,
+                     "tsc_start": sym_ts, "tsc_end": sym_te},
+            "meta": meta, "V": V, "D": D, "N": N,
+            "P_col": P_col, "V_per_pe": V_per_pe,
+            "kernel_kind": "gather_multi_fp16"}
+
+
+def _run_gather_multi_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 18 #3 Phase 2-N: per-call run for multi-PE row-shard
+    Gather. Same caller contract as the single-PE Gather (file is a
+    [N] index buffer; output written as [N, D] f32). The indices buffer
+    is broadcast to every PE in the row strip via memcpy_h2d_rowbcast
+    (row_count=1, col_count=P_col); only the root PE (px=0) returns
+    the assembled output."""
+    runner = state["runner"]; syms = state["syms"]
+    V = state["V"]; D = state["D"]; N = state["N"]
+    P_col = state["P_col"]
+    elems_y_u32 = (N * D) // 2
+    indices = np.load(x_path).ravel()
+    indices = indices.astype(np.uint32, copy=False)
+    if indices.size != N:
+        if indices.size < N:
+            pad = np.zeros(N - indices.size, dtype=np.uint32)
+            indices = np.concatenate([indices, pad])
+        else:
+            return {"ok": False, "error": f"indices.size {indices.size} > kernel N={N}; orchestrator must tile"}
+    # Broadcast indices to all P_col PEs in the row strip. Matches the
+    # experiments/gather_multi_f16_smoke/run_smoke.py contract.
+    idx_u32 = np.ascontiguousarray(indices, dtype=np.uint32)
+    runner.memcpy_h2d_rowbcast(syms["indices"], idx_u32, 0, 0, P_col, 1, N,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    # Only root PE (px=0) holds the assembled output.
+    y_u32 = np.zeros(elems_y_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, syms["y"], 0, 0, 1, 1, elems_y_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    # Collect tsc from every PE; report max as the wall cycle count.
+    tsc_s = np.zeros((P_col, 2), dtype=np.uint32)
+    tsc_e = np.zeros((P_col, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, P_col, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, P_col, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    y_f16 = y_u32.view(np.float16).reshape(N, D)
+    np.save(y_path, y_f16.astype(np.float32))
+    starts = np.array([_u48(tsc_s[p]) for p in range(P_col)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(P_col)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(y_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    return {"ok": True, "V": V, "D": D, "N": N, "P_col": P_col,
+            "cycles_max": int(elapsed.max()),
+            "cycles_mean": float(elapsed.mean()),
+            "dtype": "fp16"}
+
+
+def _load_gather_multi_chunked_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 18 #3 Phase 3: pool loader for the chunked multi-PE
+    row-shard Gather. Same data sharding contract as the Phase 2 loader;
+    additionally surfaces N_TILE so the runner can size readbacks
+    correctly. The kernel iterates N/N_TILE tiles internally per call,
+    so the host-visible launch protocol is unchanged from Phase 2."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    V = int(meta["V"]); D = int(meta["D"]); N = int(meta["kernel_N"])
+    N_TILE = int(meta["N_TILE"])
+    P_col = int(meta["P_col"]); V_per_pe = int(meta["V_per_pe"])
+    if V_per_pe * P_col < V:
+        raise ValueError(f"V_per_pe*P_col={V_per_pe*P_col} < V={V}")
+    if N % N_TILE:
+        raise ValueError(f"N_TILE={N_TILE} must divide N={N}")
+    if (V_per_pe * D) % 2 or (N * D) % 2:
+        raise ValueError(f"V_per_pe*D and N*D must be even for f16 u32-packed transfer")
+    weights_path = layer_dir / "weights.npz"
+    if not weights_path.exists():
+        weights_path = layer_dir.parent / "weights.npz"
+    weights = np.load(weights_path)
+    data_f16 = weights["data"].astype(np.float16).reshape(V, D)
+    if V_per_pe * P_col > V:
+        pad = np.zeros((V_per_pe * P_col - V, D), dtype=np.float16)
+        data_f16 = np.concatenate([data_f16, pad], axis=0)
+    data_sharded = data_f16.reshape(P_col, V_per_pe, D)
+    data_u32 = _pack_f16_pairs(data_sharded.ravel())
+    elems_per_pe_u32 = (V_per_pe * D) // 2
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_data = runner.get_id("data")
+        sym_idx  = runner.get_id("indices")
+        sym_y    = runner.get_id("y")
+        sym_ts   = runner.get_id("tsc_start")
+        sym_te   = runner.get_id("tsc_end")
+        runner.load(); runner.run()
+        runner.memcpy_h2d(sym_data, data_u32, 0, 0, P_col, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    finally:
+        os.chdir(cwd)
+    return {"runner": runner,
+            "syms": {"data": sym_data, "indices": sym_idx, "y": sym_y,
+                     "tsc_start": sym_ts, "tsc_end": sym_te},
+            "meta": meta, "V": V, "D": D, "N": N, "N_TILE": N_TILE,
+            "P_col": P_col, "V_per_pe": V_per_pe,
+            "kernel_kind": "gather_multi_chunked_fp16"}
+
+
+def _run_gather_multi_chunked_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 18 #3 Phase 3: per-call run for chunked multi-PE Gather.
+    Host-visible protocol is identical to the Phase 2 runner — caller
+    supplies [N] index buffer; root PE returns [N, D] f32. The kernel
+    internally iterates N/N_TILE reduce passes per call."""
+    runner = state["runner"]; syms = state["syms"]
+    V = state["V"]; D = state["D"]; N = state["N"]
+    N_TILE = state["N_TILE"]; P_col = state["P_col"]
+    elems_y_u32 = (N * D) // 2
+    indices = np.load(x_path).ravel()
+    indices = indices.astype(np.uint32, copy=False)
+    if indices.size != N:
+        if indices.size < N:
+            pad = np.zeros(N - indices.size, dtype=np.uint32)
+            indices = np.concatenate([indices, pad])
+        else:
+            return {"ok": False, "error": f"indices.size {indices.size} > kernel N={N}; orchestrator must tile"}
+    idx_u32 = np.ascontiguousarray(indices, dtype=np.uint32)
+    runner.memcpy_h2d_rowbcast(syms["indices"], idx_u32, 0, 0, P_col, 1, N,
+        streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+        nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(elems_y_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, syms["y"], 0, 0, 1, 1, elems_y_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((P_col, 2), dtype=np.uint32)
+    tsc_e = np.zeros((P_col, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, P_col, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, P_col, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    y_f16 = y_u32.view(np.float16).reshape(N, D)
+    np.save(y_path, y_f16.astype(np.float32))
+    starts = np.array([_u48(tsc_s[p]) for p in range(P_col)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(P_col)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(y_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    return {"ok": True, "V": V, "D": D, "N": N, "N_TILE": N_TILE, "P_col": P_col,
+            "cycles_max": int(elapsed.max()),
+            "cycles_mean": float(elapsed.mean()),
+            "dtype": "fp16"}
+
+
+def _load_gather_multi_host_tiled_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 18 #3 Phase 5: pool loader for host-tiled multi-PE
+    Gather. The kernel binary is the Phase 2 multi kernel compiled
+    with N := N_HOST_TILE. Per-PE storage drops y from N*D to
+    N_HOST_TILE*D, unlocking DistilBERT-scale gathers.
+
+    Same data-shard staging as the Phase 2 loader."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    V = int(meta["V"]); D = int(meta["D"])
+    N_HOST = int(meta["N_HOST"])
+    N_HOST_TILE = int(meta["N_HOST_TILE"])
+    P_col = int(meta["P_col"]); V_per_pe = int(meta["V_per_pe"])
+    if V_per_pe * P_col < V:
+        raise ValueError(f"V_per_pe*P_col={V_per_pe*P_col} < V={V}")
+    if N_HOST % N_HOST_TILE:
+        raise ValueError(f"N_HOST_TILE={N_HOST_TILE} must divide N_HOST={N_HOST}")
+    if (V_per_pe * D) % 2 or (N_HOST_TILE * D) % 2:
+        raise ValueError("V_per_pe*D and N_HOST_TILE*D must be even")
+    weights_path = layer_dir / "weights.npz"
+    if not weights_path.exists():
+        weights_path = layer_dir.parent / "weights.npz"
+    weights = np.load(weights_path)
+    data_f16 = weights["data"].astype(np.float16).reshape(V, D)
+    if V_per_pe * P_col > V:
+        pad = np.zeros((V_per_pe * P_col - V, D), dtype=np.float16)
+        data_f16 = np.concatenate([data_f16, pad], axis=0)
+    data_sharded = data_f16.reshape(P_col, V_per_pe, D)
+    data_u32 = _pack_f16_pairs(data_sharded.ravel())
+    elems_per_pe_u32 = (V_per_pe * D) // 2
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_data = runner.get_id("data")
+        sym_idx  = runner.get_id("indices")
+        sym_y    = runner.get_id("y")
+        sym_ts   = runner.get_id("tsc_start")
+        sym_te   = runner.get_id("tsc_end")
+        runner.load(); runner.run()
+        runner.memcpy_h2d(sym_data, data_u32, 0, 0, P_col, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    finally:
+        os.chdir(cwd)
+    return {"runner": runner,
+            "syms": {"data": sym_data, "indices": sym_idx, "y": sym_y,
+                     "tsc_start": sym_ts, "tsc_end": sym_te},
+            "meta": meta, "V": V, "D": D,
+            "N_HOST": N_HOST, "N_HOST_TILE": N_HOST_TILE,
+            "P_col": P_col, "V_per_pe": V_per_pe,
+            "kernel_kind": "gather_multi_host_tiled_fp16"}
+
+
+def _run_gather_multi_host_tiled_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 18 #3 Phase 5: per-call run for host-tiled multi-PE
+    Gather. Same caller contract as Phase 2/3 (input is [N_HOST] index
+    buffer; output written as [N_HOST, D] f32 to y_path). Internally
+    the host loops N_HOST / N_HOST_TILE times, broadcasting one
+    N_HOST_TILE-sized slice of indices per iteration and reading back
+    the assembled tile from root PE.
+
+    cycles_max here is the WALL TIME of all tile launches (sum of
+    per-tile reduces + launch overhead), not a single reduce."""
+    runner = state["runner"]; syms = state["syms"]
+    V = state["V"]; D = state["D"]
+    N_HOST = state["N_HOST"]; N_HOST_TILE = state["N_HOST_TILE"]
+    P_col = state["P_col"]
+    n_tiles = N_HOST // N_HOST_TILE
+    elems_y_tile_u32 = (N_HOST_TILE * D) // 2
+    indices = np.load(x_path).ravel()
+    indices = indices.astype(np.uint32, copy=False)
+    if indices.size != N_HOST:
+        if indices.size < N_HOST:
+            pad = np.zeros(N_HOST - indices.size, dtype=np.uint32)
+            indices = np.concatenate([indices, pad])
+        else:
+            return {"ok": False, "error": f"indices.size {indices.size} > N_HOST={N_HOST}; orchestrator must tile higher up"}
+    y_full = np.zeros((N_HOST, D), dtype=np.float16)
+    starts_all = np.zeros((n_tiles, P_col), dtype=np.int64)
+    ends_all   = np.zeros((n_tiles, P_col), dtype=np.int64)
+    for ti in range(n_tiles):
+        idx_slice = np.ascontiguousarray(
+            indices[ti * N_HOST_TILE:(ti + 1) * N_HOST_TILE],
+            dtype=np.uint32,
+        )
+        runner.memcpy_h2d_rowbcast(syms["indices"], idx_slice, 0, 0, P_col, 1,
+            N_HOST_TILE, streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+            nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.launch("main", nonblock=False)
+        y_u32 = np.zeros(elems_y_tile_u32, dtype=np.uint32)
+        runner.memcpy_d2h(y_u32, syms["y"], 0, 0, 1, 1, elems_y_tile_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        tsc_s = np.zeros((P_col, 2), dtype=np.uint32)
+        tsc_e = np.zeros((P_col, 2), dtype=np.uint32)
+        runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, P_col, 1, 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, P_col, 1, 2, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        y_full[ti * N_HOST_TILE:(ti + 1) * N_HOST_TILE] = (
+            y_u32.view(np.float16).reshape(N_HOST_TILE, D)
+        )
+        for p in range(P_col):
+            starts_all[ti, p] = _u48(tsc_s[p])
+            ends_all[ti, p]   = _u48(tsc_e[p])
+    np.save(y_path, y_full.astype(np.float32))
+    elapsed_per_tile = ends_all - starts_all
+    np.savez(y_path.with_suffix(".tsc.npz"),
+             tsc_start=starts_all, tsc_end=ends_all,
+             elapsed=elapsed_per_tile)
+    # Wall cycles = sum of per-tile max-PE cycles (launches are sequential).
+    per_tile_max = elapsed_per_tile.max(axis=1)
+    return {"ok": True, "V": V, "D": D,
+            "N_HOST": N_HOST, "N_HOST_TILE": N_HOST_TILE, "n_tiles": int(n_tiles),
+            "P_col": P_col,
+            "cycles_max": int(per_tile_max.sum()),
+            "cycles_per_tile_max": int(per_tile_max.max()),
+            "cycles_per_tile_mean": float(per_tile_max.mean()),
+            "dtype": "fp16"}
+
+
+def _load_ln_add_fp16(layer_dir: Path) -> dict:
+    """v1.65 Day 11: pool loader for fused Add+LayerNorm. Stages
+    gamma/beta weights once at load time; per-call only stages x and
+    residual activations."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    N = int(meta["kernel_N"]); D = int(meta["D"])
+    if D % 2:
+        raise ValueError(f"D={D} must be even for f16 u32-packed transfer")
+    weights_path = layer_dir / "weights.npz"
+    if not weights_path.exists():
+        weights_path = layer_dir.parent / "weights.npz"
+    weights = np.load(weights_path)
+    gamma_1d = weights["gamma"].astype(np.float32).reshape(-1)
+    beta_1d  = weights["beta"].astype(np.float32).reshape(-1)
+    if gamma_1d.size != D or beta_1d.size != D:
+        raise ValueError(f"gamma/beta size mismatch: D={D} got {gamma_1d.size},{beta_1d.size}")
+    gamma_n = np.tile(gamma_1d, (N, 1))
+    beta_n  = np.tile(beta_1d,  (N, 1))
+    gamma_u32 = _pack_f16_pairs(gamma_n.ravel())
+    beta_u32  = _pack_f16_pairs(beta_n.ravel())
+    elems_per_pe_u32 = D // 2
+
+    cwd = os.getcwd()
+    os.chdir(layer_dir)
+    try:
+        runner = SdkRuntime("out")
+        sym_x        = runner.get_id("x")
+        sym_residual = runner.get_id("residual")
+        sym_gamma    = runner.get_id("gamma")
+        sym_beta     = runner.get_id("beta")
+        sym_y        = runner.get_id("y")
+        sym_ts       = runner.get_id("tsc_start")
+        sym_te       = runner.get_id("tsc_end")
+        runner.load(); runner.run()
+        runner.memcpy_h2d(sym_gamma, gamma_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+        runner.memcpy_h2d(sym_beta,  beta_u32,  0, 0, N, 1, elems_per_pe_u32, streaming=False,
+            data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    finally:
+        os.chdir(cwd)
+    return {"runner": runner,
+            "syms": {"x": sym_x, "residual": sym_residual,
+                     "gamma": sym_gamma, "beta": sym_beta, "y": sym_y,
+                     "tsc_start": sym_ts, "tsc_end": sym_te},
+            "meta": meta, "N": N, "D": D, "kernel_kind": "ln_add_fp16"}
+
+
+def _run_ln_add_fp16(state: dict, x_path: Path, y_path: Path) -> dict:
+    """v1.65 Day 11: per-call run for fused Add+LayerNorm. Expects the
+    input file to be a [2, N, D] f32 stack of (x, residual)."""
+    runner = state["runner"]; syms = state["syms"]
+    N = state["N"]; D = state["D"]
+    elems_per_pe_u32 = D // 2
+    stack = np.load(x_path).astype(np.float32)
+    if stack.shape != (2, N, D):
+        return {"ok": False, "error": f"stack shape {stack.shape} != (2, {N}, {D})"}
+    x_u32        = _pack_f16_pairs(stack[0].ravel())
+    residual_u32 = _pack_f16_pairs(stack[1].ravel())
+    runner.memcpy_h2d(syms["x"], x_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_h2d(syms["residual"], residual_u32, 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.launch("main", nonblock=False)
+    y_u32 = np.zeros(N * elems_per_pe_u32, dtype=np.uint32)
+    runner.memcpy_d2h(y_u32, syms["y"], 0, 0, N, 1, elems_per_pe_u32, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    tsc_s = np.zeros((N, 2), dtype=np.uint32)
+    tsc_e = np.zeros((N, 2), dtype=np.uint32)
+    runner.memcpy_d2h(tsc_s, syms["tsc_start"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    runner.memcpy_d2h(tsc_e, syms["tsc_end"], 0, 0, N, 1, 2, streaming=False,
+        data_type=MemcpyDataType.MEMCPY_32BIT, nonblock=False, order=MemcpyOrder.ROW_MAJOR)
+    y_f16 = y_u32.view(np.float16).astype(np.float32).reshape(N, D)
+    np.save(y_path, y_f16)
+    starts = np.array([_u48(tsc_s[p]) for p in range(N)], dtype=np.int64)
+    ends   = np.array([_u48(tsc_e[p]) for p in range(N)], dtype=np.int64)
+    elapsed = ends - starts
+    np.savez(y_path.with_suffix(".tsc.npz"), tsc_start=starts, tsc_end=ends, elapsed=elapsed)
+    return {"ok": True, "N": N, "D": D,
+            "cycles_max": int(elapsed.max()),
+            "cycles_mean": float(elapsed.mean()),
+            "dtype": "fp16"}
+
+
+def _load_layer(layer_dir: Path) -> dict:
+    """Pick loader by meta.op + meta.dtype. v1.51.5 added fp16 siblings
+    so persistent-pool sessions amortize apptainer mount across many
+    fp16 launches (matches the existing fp32 contract)."""
+    meta = json.loads((layer_dir / "meta.json").read_text())
+    op = meta.get("op", "Gemm")
+    is_fp16 = meta.get("dtype") == "fp16"
+    if op == "FusedMlp":
+        # v1.65 Day 16-6: 2D-grid variant has its own loader (per-PE
+        # weight tiles via memcpy_h2d across both axes). The 1D loader
+        # is the default fallback.
+        if meta.get("kernel_kind") == "fused_mlp_2d":
+            return _load_fused_mlp_2d_fp16(layer_dir)
+        return _load_fused_mlp_fp16(layer_dir)
+    if op == "Gemm" or op == "Conv":
+        # v1.62 Day 5: rect-SUMMA Gemm path takes highest precedence.
+        # Static-W contract (load stages W; run stages X^T as B).
+        if is_fp16 and meta.get("kernel_kind") == "summa_rect_gemm":
+            return _load_summa_rect_fp16(layer_dir)
+        # v1.70 Day 5d: wafer-parallel batched path takes precedence over
+        # v1.61.5 row-batched when the emit chose kernel_kind=
+        # "gemm_batched_parallel". The wafer path uses B fabric rows;
+        # per-PE storage is independent of B.
+        if is_fp16 and meta.get("kernel_kind") == "gemm_batched_parallel":
+            return _load_gemm_batched_parallel_fp16(layer_dir)
+        # v1.61.5: when meta declares batch_n > 1 under fp16, route to the
+        # in-launch row-batched gemm_batched_fp16 path. Same static-W
+        # contract; differs only in the per-call protocol (N rows per
+        # launch instead of 1).
+        if is_fp16 and int(meta.get("batch_n", 1)) > 1:
+            return _load_gemm_batched_fp16(layer_dir)
+        return _load_gemm_fp16(layer_dir) if is_fp16 else _load_gemm(layer_dir)
+    if op == "Erf":
+        kind = "erf_fp16" if is_fp16 else "erf"
+        return _load_unary(layer_dir, kind)
+    if op == "Softmax":
+        kind = "softmax_fp16" if is_fp16 else "softmax"
+        return _load_unary(layer_dir, kind)
+    if op == "Gelu":
+        # v1.65 Day 10 follow-up: on-PE polynomial GELU. fp16 only
+        # (no f32 sibling — q7 coefficient ~4e-9 is subnormal in f16
+        # anyway, so the kernel runs mixed-precision internally).
+        return _load_unary(layer_dir, "gelu_fp16")
+    if op == "FusedLnAdd":
+        # v1.65 Day 11: fused (Add + LayerNorm) in one launch. fp16-only.
+        return _load_ln_add_fp16(layer_dir)
+    if op == "Gather":
+        # v1.65 Day 12-13: on-PE embedding lookup (data_const mode). fp16-only.
+        # v1.65 Day 18 #3 Phase 2-N: multi-PE row-shard variant.
+        # v1.65 Day 18 #3 Phase 3: chunked-N variant (per-PE f32 partial
+        # scratch sized N_TILE*D instead of N*D).
+        # v1.65 Day 18 #3 Phase 5: host-tiled variant (per-PE y sized
+        # N_HOST_TILE*D, host loops N_HOST/N_HOST_TILE times per call).
+        kk = meta.get("kernel_kind")
+        if kk == "gather_multi_host_tiled":
+            return _load_gather_multi_host_tiled_fp16(layer_dir)
+        if kk == "gather_multi_chunked":
+            return _load_gather_multi_chunked_fp16(layer_dir)
+        if kk == "gather_multi":
+            return _load_gather_multi_fp16(layer_dir)
+        return _load_gather_fp16(layer_dir)
+    raise NotImplementedError(f"kernel_session_driver: op={op!r} not supported yet")
+
+
+def _run_layer(state: dict, x_path: Path, y_path: Path) -> dict:
+    kk = state["kernel_kind"]
+    if kk == "gemm":
+        return _run_gemm(state, x_path, y_path)
+    if kk == "gemm_fp16":
+        return _run_gemm_fp16(state, x_path, y_path)
+    if kk == "gemm_batched_fp16":
+        return _run_gemm_batched_fp16(state, x_path, y_path)
+    if kk == "gemm_batched_parallel":
+        return _run_gemm_batched_parallel_fp16(state, x_path, y_path)
+    if kk == "summa_rect":
+        return _run_summa_rect_fp16(state, x_path, y_path)
+    if kk == "fused_mlp":
+        return _run_fused_mlp_fp16(state, x_path, y_path)
+    if kk == "fused_mlp_2d":
+        return _run_fused_mlp_2d_fp16(state, x_path, y_path)
+    if kk in ("erf", "softmax"):
+        return _run_unary(state, x_path, y_path)
+    if kk in ("erf_fp16", "softmax_fp16", "gelu_fp16"):
+        return _run_unary_fp16(state, x_path, y_path)
+    if kk == "ln_add_fp16":
+        return _run_ln_add_fp16(state, x_path, y_path)
+    if kk == "gather_fp16":
+        return _run_gather_fp16(state, x_path, y_path)
+    if kk == "gather_multi_fp16":
+        return _run_gather_multi_fp16(state, x_path, y_path)
+    if kk == "gather_multi_chunked_fp16":
+        return _run_gather_multi_chunked_fp16(state, x_path, y_path)
+    if kk == "gather_multi_host_tiled_fp16":
+        return _run_gather_multi_host_tiled_fp16(state, x_path, y_path)
+    raise NotImplementedError(f"unknown kernel_kind {kk!r}")
+
+
+def shutdown() -> None:
+    if "runner" in STATE:
+        try:
+            STATE["runner"].stop()
+        except Exception:
+            pass
+        STATE.clear()
+
+
+def main() -> int:
+    sys.stdout.write(json.dumps({"ok": True, "ready": True, "pid": os.getpid()}) + "\n")
+    sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"ok": False, "error": f"bad json: {e}"}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        action = req.get("action")
+        try:
+            if action == "load":
+                if "runner" in STATE:
+                    sys.stdout.write(json.dumps({"ok": False, "error": "runtime already loaded"}) + "\n")
+                    sys.stdout.flush()
+                    continue
+                layer_dir = Path(req["layer_dir"]).resolve()
+                state = _load_layer(layer_dir)
+                state["layer_dir"] = str(layer_dir)
+                STATE.update(state)
+                resp = {"ok": True, "loaded": str(layer_dir), "kernel_kind": STATE["kernel_kind"]}
+            elif action == "run":
+                if "runner" not in STATE:
+                    resp = {"ok": False, "error": "no runtime loaded; send 'load' first"}
+                else:
+                    resp = _run_layer(STATE, Path(req["x_path"]).resolve(), Path(req["y_path"]).resolve())
+            elif action == "exit":
+                sys.stdout.write(json.dumps({"ok": True, "exited": True}) + "\n")
+                sys.stdout.flush()
+                shutdown()
+                return 0
+            else:
+                resp = {"ok": False, "error": f"unknown action {action!r}"}
+        except Exception as e:
+            resp = {"ok": False, "error": f"{type(e).__name__}: {e}", "tb": traceback.format_exc()}
+
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+
+    shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def _emit_top_level_run(build: Path, model: ParsedModel, input_shape: tuple[int, ...]) -> None:
+    """Orchestrator: walks the manifest, applies per-op host logic.
+
+    Conv: host im2col on input (4D tensor [C, H, W]) -> [out_h*out_w, K] patches,
+          run conv kernel, reshape result to [out_c, out_h, out_w].
+    Relu: host clamp.
+    Flatten: host reshape to 1D.
+    Gemm: identity input prep (1D vector), run kernel, output is 1D.
+    """
+    script = '''"""Top-level CNN orchestrator: walks the manifest, applies host-side
+transforms (im2col, ReLU, Flatten), and shells out to cs_python for each
+compiled CSL layer.
+
+Run with plain python3 (NOT cs_python) — needs numpy on the host but
+must NOT be inside the cs_python container, because we spawn cs_python
+as a subprocess for each layer (the SDK simulator only supports one
+SdkRuntime session per Python process, so we use one process per layer).
+
+v1.21 Cut 1.5: when a build has on-PE LayerNorm steps, this orchestrator
+spawns ONE persistent cs_python child running ln_session_driver.py and
+routes all LN dispatches through it via JSONL. Compared to the old
+"one cs_python subprocess per LN" pattern, this collapses 14× container-
+mount + 14× SdkRuntime-load to 1×. The persistent child is lazy
+(spawned on first LN call) and torn down via atexit.
+
+    python3 run.py --input input.npy --output output.npy
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+
+# v1.20 Day 5: hoist scipy.special.erf to module-level. Used by the
+# host GELU helper. Previously imported lazily inside gelu(); the
+# first call paid a one-time ~600ms scipy.special init cost (29% of
+# DistilBERT inference time) which the profiler caught in v1.20.
+try:
+    from scipy.special import erf as _scipy_erf
+except ImportError:
+    _scipy_erf = None
+
+BUILD_DIR = Path(__file__).parent
+
+
+# v1.21 Cut 1.5: persistent cs_python child for LayerNorm dispatch.
+# Lazy-spawned on first on-PE LN call; reused for the rest of the
+# inference; torn down via atexit. The child runs ln_session_driver.py
+# (emitted into BUILD_DIR by cnn_emitter at compile time) and holds
+# ONE SdkRuntime open per (N,D,eps) shape so we pay 1× simulator-mount
+# instead of 14× per inference.
+_ln_session_proc = None  # subprocess.Popen
+_ln_session_root = None  # Path to /tmp staging dir mirroring BUILD_DIR
+
+
+def _stage_ln_session_root() -> "Path":
+    """Mirror BUILD_DIR to a /tmp scratch dir (cs_python's apptainer
+    can't bind paths with spaces; staging once at session start avoids
+    14× per-call staging)."""
+    global _ln_session_root
+    if _ln_session_root is not None:
+        return _ln_session_root
+    if " " in str(BUILD_DIR):
+        scratch = Path(tempfile.mkdtemp(prefix="onnx2csl_session_"))
+        # Copy each layernorm_*/ tree (only what we need for LN) plus
+        # the driver script. Skip large/unrelated dirs to keep staging
+        # cheap.
+        for item in BUILD_DIR.iterdir():
+            if item.name == "ln_session_driver.py":
+                shutil.copy2(item, scratch / item.name)
+            elif item.is_dir() and item.name.startswith("layernorm_"):
+                shutil.copytree(item, scratch / item.name)
+        _ln_session_root = scratch
+    else:
+        _ln_session_root = BUILD_DIR
+    return _ln_session_root
+
+
+def _ensure_ln_session():
+    """Spawn the persistent cs_python child if not already running.
+    Returns the Popen handle. Idempotent."""
+    global _ln_session_proc
+    if _ln_session_proc is not None and _ln_session_proc.poll() is None:
+        return _ln_session_proc
+    root = _stage_ln_session_root()
+    driver = root / "ln_session_driver.py"
+    if not driver.exists():
+        raise RuntimeError(f"ln_session_driver.py not found at {driver}")
+    _ln_session_proc = subprocess.Popen(
+        ["cs_python", "ln_session_driver.py"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        # stderr stays on the parent's stderr so cslc/sim warnings
+        # are visible during dev.
+        cwd=str(root), text=True, bufsize=1,
+        env={**os.environ, "PYTHONUNBUFFERED": "1",
+             "SINGULARITYENV_PYTHONUNBUFFERED": "1",
+             "APPTAINERENV_PYTHONUNBUFFERED": "1"},
+    )
+    # Read the ready ack — distinguishes "child up" from "child died".
+    # Skip the apptainer/SDK info banners that print before our ack.
+    while True:
+        line = _ln_session_proc.stdout.readline()
+        if not line:
+            raise RuntimeError("ln_session: child died before ready ack")
+        s = line.lstrip()
+        if s.startswith("{"):
+            break
+        sys.stderr.write(f"[ln_session.child] {line}")
+        sys.stderr.flush()
+    ack = json.loads(line)
+    if not ack.get("ready"):
+        raise RuntimeError(f"ln_session: bad ack {ack!r}")
+    print(f"  [ln_session] cs_python child up (pid={ack.get('pid')}, root={root})")
+    atexit.register(_close_ln_session)
+    return _ln_session_proc
+
+
+def _close_ln_session() -> None:
+    global _ln_session_proc, _ln_session_root
+    if _ln_session_proc is not None and _ln_session_proc.poll() is None:
+        try:
+            _ln_session_proc.stdin.write(json.dumps({"action": "exit"}) + "\\n")
+            _ln_session_proc.stdin.flush()
+            _ln_session_proc.wait(timeout=15)
+        except Exception:
+            try:
+                _ln_session_proc.kill()
+            except Exception:
+                pass
+    _ln_session_proc = None
+    if _ln_session_root is not None and _ln_session_root != BUILD_DIR:
+        shutil.rmtree(_ln_session_root, ignore_errors=True)
+    _ln_session_root = None
+
+
+# v1.36: persistent cs_python session pool keyed by layer_dir. One child
+# process per Gemm/Conv layer holds the SdkRuntime open + W/b staged once.
+# Subsequent run requests reuse the loaded runtime (memcpy x, launch,
+# memcpy y). Massive win in --serve mode where a single orchestrator
+# process handles many inferences. Single-inference benefit is small
+# but real (saves SdkRuntime teardown).
+_kernel_sessions: dict = {}        # layer_dir_str -> {"proc": Popen, "root": Path}
+
+
+def _ensure_kernel_session(layer_dir: "Path"):
+    """Lazy-spawn a cs_python child for `layer_dir`. Idempotent.
+
+    Stages the layer_dir to /tmp if BUILD_DIR contains spaces (cs_python
+    apptainer mount can't handle them). Returns (proc, run_dir).
+    """
+    key = str(layer_dir.resolve())
+    cached = _kernel_sessions.get(key)
+    if cached is not None and cached["proc"].poll() is None:
+        return cached["proc"], cached["root"]
+
+    if " " in str(BUILD_DIR):
+        scratch = Path(tempfile.mkdtemp(prefix="onnx2csl_ks_"))
+        # Copy the layer_dir tree + driver
+        for item in layer_dir.iterdir():
+            if item.is_dir():
+                shutil.copytree(item, scratch / item.name)
+            else:
+                shutil.copy2(item, scratch / item.name)
+        # Also copy the driver from BUILD_DIR root
+        driver_src = BUILD_DIR / "kernel_session_driver.py"
+        if driver_src.exists():
+            shutil.copy2(driver_src, scratch / "kernel_session_driver.py")
+        run_dir = scratch
+    else:
+        run_dir = layer_dir
+        # The driver lives in BUILD_DIR; copy/symlink into layer_dir if needed
+        local_driver = layer_dir / "kernel_session_driver.py"
+        if not local_driver.exists():
+            shutil.copy2(BUILD_DIR / "kernel_session_driver.py", local_driver)
+
+    proc = subprocess.Popen(
+        ["cs_python", "kernel_session_driver.py"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        cwd=str(run_dir), text=True, bufsize=1,
+        env={**os.environ, "PYTHONUNBUFFERED": "1",
+             "SINGULARITYENV_PYTHONUNBUFFERED": "1",
+             "APPTAINERENV_PYTHONUNBUFFERED": "1"},
+    )
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"kernel_session({layer_dir.name}): child died before ready ack")
+        s = line.lstrip()
+        if s.startswith("{"):
+            break
+        sys.stderr.write(f"[ks.{layer_dir.name}] {line}")
+        sys.stderr.flush()
+    ack = json.loads(line)
+    if not ack.get("ready"):
+        raise RuntimeError(f"kernel_session({layer_dir.name}): bad ack {ack!r}")
+
+    # Send load
+    load_req = {"action": "load", "layer_dir": str(run_dir)}
+    proc.stdin.write(json.dumps(load_req) + "\\n"); proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"kernel_session({layer_dir.name}): child died during load")
+        s = line.lstrip()
+        if s.startswith("{"):
+            break
+        sys.stderr.write(f"[ks.{layer_dir.name}] {line}")
+        sys.stderr.flush()
+    resp = json.loads(line)
+    if not resp.get("ok"):
+        raise RuntimeError(f"kernel_session({layer_dir.name}): load failed: {resp.get('error')}")
+    print(f"  [ks.{layer_dir.name}] loaded {resp.get('kernel_kind')} runtime (pid={ack.get('pid')})")
+
+    _kernel_sessions[key] = {"proc": proc, "root": run_dir}
+    if not _kernel_sessions.get("_atexit_registered"):
+        atexit.register(_close_kernel_sessions)
+        _kernel_sessions["_atexit_registered"] = True
+    return proc, run_dir
+
+
+def _close_kernel_sessions() -> None:
+    for key, entry in list(_kernel_sessions.items()):
+        if key == "_atexit_registered":
+            continue
+        proc = entry["proc"]
+        if proc.poll() is None:
+            try:
+                proc.stdin.write(json.dumps({"action": "exit"}) + "\\n")
+                proc.stdin.flush()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        root = entry.get("root")
+        if root is not None and root != BUILD_DIR and " " in str(BUILD_DIR):
+            shutil.rmtree(root, ignore_errors=True)
+    _kernel_sessions.clear()
+
+
+def prewarm_kernel_sessions(manifest: dict, max_workers: int = 8) -> dict:
+    """v1.38: Parallel pre-spawn of all kernel sessions referenced by
+    the manifest. Without this, _ensure_kernel_session is called
+    lazily as each layer is first hit — apptainer mounts happen
+    SERIALLY, paying ~30-60s × N layers on the cold inference. Pre-warm
+    overlaps the mounts via threading so the cost collapses to
+    ~max(per-mount).
+
+    Returns {"warmed": [...], "failed": [...]} for diagnostics. On
+    individual failures, the lazy fallback path still works — those
+    layers spawn on demand the first time they're called.
+    """
+    import concurrent.futures
+    seen: set = set()
+    layer_dirs: list = []
+    # v1.41 attempted to extend SESSION_OPS to ("Gemm", "Conv", "Erf",
+    # "Softmax") with prewarm, hoping that v1.38's prewarm-ordering
+    # fix would also unblock mixed-kernel-kind concurrent simfabs.
+    # It did NOT — sim still crashes 'received 0 bytes' on inference 1
+    # with 3 mixed kinds (commit XXXXXXX). Prewarm fixes lazy-spawn
+    # ordering but the simulator has a hard limit on >2 concurrent
+    # mixed-kind Simfabric instances. Reverted to Gemm/Conv only.
+    # Real silicon has no Simfabric — Erf/Softmax dispatchers can be
+    # flipped to call_kernel_session there.
+    SESSION_OPS = ("Gemm", "Conv")
+    for step in manifest.get("steps", []):
+        op = step.get("op")
+        if op not in SESSION_OPS:
+            continue
+        ld = step.get("layer_dir")
+        if not ld or ld in seen:
+            continue
+        seen.add(ld)
+        layer_dirs.append(BUILD_DIR / ld)
+
+    if not layer_dirs:
+        return {"warmed": [], "failed": []}
+
+    print(f"  [prewarm] spawning {len(layer_dirs)} kernel sessions in parallel "
+          f"(max_workers={max_workers})...")
+    t0 = time.perf_counter() if "time" in globals() else None
+    warmed = []; failed = []
+
+    def _spawn(ld):
+        try:
+            _ensure_kernel_session(ld)
+            return ld, None
+        except Exception as e:
+            return ld, e
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for ld, err in ex.map(_spawn, layer_dirs):
+            if err is None:
+                warmed.append(str(ld.name))
+            else:
+                failed.append((str(ld.name), str(err)))
+
+    if t0 is not None:
+        dt = time.perf_counter() - t0
+        print(f"  [prewarm] done in {dt:.2f}s "
+              f"({len(warmed)} warmed, {len(failed)} failed)")
+    if failed:
+        for nm, e in failed[:5]:
+            print(f"  [prewarm.fail] {nm}: {e}")
+    return {"warmed": warmed, "failed": failed}
+
+
+def call_kernel_session(layer_dir: "Path", X: "np.ndarray") -> "np.ndarray":
+    """Persistent-session equivalent of call_cs_python_layer.
+
+    Falls back to call_cs_python_layer on session failure (e.g. cs_python
+    not on PATH, simfab error). Caller handles the per-call vs session
+    decision via this wrapper — Gemm/Conv branches flip to it.
+    """
+    try:
+        proc, run_dir = _ensure_kernel_session(layer_dir)
+    except Exception as e:
+        print(f"  [ks.{layer_dir.name}] session spawn failed ({e}); falling back to per-call")
+        return call_cs_python_layer(layer_dir, X)
+
+    x_path = run_dir / "_ks_in.npy"
+    y_path = run_dir / "_ks_out.npy"
+    np.save(x_path, X)
+    req = {"action": "run", "x_path": str(x_path), "y_path": str(y_path)}
+    proc.stdin.write(json.dumps(req) + "\\n"); proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"kernel_session({layer_dir.name}): child died during run")
+        s = line.lstrip()
+        if s.startswith("{"):
+            break
+        sys.stderr.write(f"[ks.{layer_dir.name}] {line}")
+        sys.stderr.flush()
+    resp = json.loads(line)
+    if not resp.get("ok"):
+        raise RuntimeError(f"kernel_session({layer_dir.name}): run failed: {resp.get('error')}")
+    return np.load(y_path)
+
+
+def call_layernorm_session(bucket_dir: "Path", weights_path: "Path",
+                            x: np.ndarray) -> np.ndarray:
+    """Dispatch one LN call through the persistent cs_python child.
+
+    bucket_dir: per-LN compiled-kernel dir (e.g. layernorm_5/n16).
+    weights_path: per-LN weights.npz with gamma+beta.
+    x: [N, D] f32 input for this LN call.
+
+    Returns y: [N, D] f32. Falls back to spawning a fresh cs_python
+    on shape conflict (Simfabric singleton means we can't open a
+    second-shape runtime; orchestrator sees the failure and uses
+    the legacy per-call cs_python path).
+    """
+    proc = _ensure_ln_session()
+    root = _ln_session_root
+    # Map paths into the staged root if applicable.
+    def _to_root(p: "Path") -> "Path":
+        try:
+            rel = Path(p).resolve().relative_to(BUILD_DIR.resolve())
+        except ValueError:
+            return Path(p).resolve()
+        return root / rel
+
+    bd = _to_root(bucket_dir)
+    wp = _to_root(weights_path)
+    x_path = root / "_ln_x.npy"
+    y_path = root / "_ln_y.npy"
+    np.save(x_path, x)
+    req = {"action": "ln",
+           "bucket_dir": str(bd),
+           "weights_path": str(wp),
+           "x_path": str(x_path),
+           "y_path": str(y_path)}
+    proc.stdin.write(json.dumps(req) + "\\n")
+    proc.stdin.flush()
+    # The SDK prints warnings on stdout (e.g. "SDKR100 ... WARNING") which
+    # we have to skip to find our JSONL response. Read until we get a line
+    # starting with '{' (and surface anything else on parent stderr so it's
+    # not silently lost).
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("ln_session: child closed stdout unexpectedly")
+        s = line.lstrip()
+        if s.startswith("{"):
+            break
+        sys.stderr.write(f"[ln_session.child] {line}")
+        sys.stderr.flush()
+    resp = json.loads(line)
+    if not resp.get("ok"):
+        # Don't tear down on every error — the caller may want to fall
+        # back. But surface the error so it's diagnosable.
+        raise RuntimeError(f"ln_session error: {resp.get('error')}")
+    return np.load(y_path)
+
+
+def im2col(x_3d: np.ndarray, kh: int, kw: int, sh: int, sw: int, ph: int, pw: int):
+    """[C, H, W] -> ([out_h*out_w, C*kh*kw], out_h, out_w)."""
+    C, H, W = x_3d.shape
+    out_h = (H + 2 * ph - kh) // sh + 1
+    out_w = (W + 2 * pw - kw) // sw + 1
+    padded = np.zeros((C, H + 2 * ph, W + 2 * pw), dtype=np.float32)
+    padded[:, ph:ph + H, pw:pw + W] = x_3d
+    cols = np.zeros((out_h * out_w, C * kh * kw), dtype=np.float32)
+    idx = 0
+    for oh in range(out_h):
+        for ow in range(out_w):
+            cols[idx] = padded[:, oh*sh:oh*sh+kh, ow*sw:ow*sw+kw].reshape(-1)
+            idx += 1
+    return cols, out_h, out_w
+
+
+def maxpool(x_3d, kh, kw, sh, sw, ph, pw):
+    """[C, H, W] -> [C, out_h, out_w] using max over kh x kw windows."""
+    C, H, W = x_3d.shape
+    out_h = (H + 2 * ph - kh) // sh + 1
+    out_w = (W + 2 * pw - kw) // sw + 1
+    if ph or pw:
+        padded = np.full((C, H + 2 * ph, W + 2 * pw), -np.inf, dtype=np.float32)
+        padded[:, ph:ph + H, pw:pw + W] = x_3d
+    else:
+        padded = x_3d
+    out = np.zeros((C, out_h, out_w), dtype=np.float32)
+    for oh in range(out_h):
+        for ow in range(out_w):
+            window = padded[:, oh*sh:oh*sh+kh, ow*sw:ow*sw+kw]
+            out[:, oh, ow] = window.reshape(C, -1).max(axis=1)
+    return out
+
+
+def avgpool(x_3d, kh, kw, sh, sw, ph, pw, count_include_pad=False):
+    """[C, H, W] -> [C, out_h, out_w] using mean over kh x kw windows.
+
+    When count_include_pad is False (PyTorch default) we divide by the
+    number of REAL (unpadded) elements in each window. Padded positions
+    contribute 0 to the sum but are excluded from the divisor. When
+    True we always divide by kh*kw.
+    """
+    C, H, W = x_3d.shape
+    out_h = (H + 2 * ph - kh) // sh + 1
+    out_w = (W + 2 * pw - kw) // sw + 1
+    padded = np.zeros((C, H + 2 * ph, W + 2 * pw), dtype=np.float32) if (ph or pw) else x_3d
+    if ph or pw:
+        padded[:, ph:ph + H, pw:pw + W] = x_3d
+    out = np.zeros((C, out_h, out_w), dtype=np.float32)
+    for oh in range(out_h):
+        for ow in range(out_w):
+            h0, w0 = oh * sh, ow * sw
+            window = padded[:, h0:h0 + kh, w0:w0 + kw]
+            if count_include_pad or not (ph or pw):
+                out[:, oh, ow] = window.mean(axis=(1, 2))
+            else:
+                # Count only positions inside the original [H, W] frame.
+                hi0, hi1 = max(h0, ph), min(h0 + kh, ph + H)
+                wi0, wi1 = max(w0, pw), min(w0 + kw, pw + W)
+                count = max(1, (hi1 - hi0) * (wi1 - wi0))
+                out[:, oh, ow] = window.sum(axis=(1, 2)) / count
+    return out
+
+
+def softmax(x, axis=-1):
+    """Numerically stable softmax along `axis`."""
+    x = x - x.max(axis=axis, keepdims=True)
+    exp_x = np.exp(x)
+    return exp_x / exp_x.sum(axis=axis, keepdims=True)
+
+
+def gelu(x, approximate="none"):
+    """ONNX Gelu. The two formulations differ by ~1e-7 — pick by attribute."""
+    if approximate == "tanh":
+        # 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+        c = np.float32(np.sqrt(2.0 / np.pi))
+        return 0.5 * x * (1.0 + np.tanh(c * (x + 0.044715 * x ** 3)))
+    # Exact: x * 0.5 * (1 + erf(x / sqrt(2))) — uses module-level scipy.
+    if _scipy_erf is None:
+        raise RuntimeError("scipy required for exact GELU; pip install scipy")
+    return 0.5 * x * (1.0 + _scipy_erf(x / np.float32(np.sqrt(2.0))))
+
+
+def layernorm(x, gamma, beta, axis=-1, eps=1e-5):
+    """LayerNorm over the trailing dims starting at `axis`. ONNX axis=-1
+    means normalize the last dim only — the transformer convention."""
+    if axis < 0:
+        axis = x.ndim + axis
+    norm_axes = tuple(range(axis, x.ndim))
+    mean = x.mean(axis=norm_axes, keepdims=True)
+    var = x.var(axis=norm_axes, keepdims=True)
+    y = (x - mean) / np.sqrt(var + eps)
+    return (y * gamma + beta).astype(np.float32, copy=False)
+
+
+def depthwise_conv(x_3d, W, b, kh, kw, sh, sw, ph, pw):
+    """Per-channel 2D conv: each input channel has its own kh*kw filter.
+    x_3d: [C, H, W_in], W: [C, kh, kw], b: [C] -> [C, out_h, out_w].
+    No cross-channel summation — the depthwise property."""
+    C, H, Win = x_3d.shape
+    out_h = (H + 2 * ph - kh) // sh + 1
+    out_w = (Win + 2 * pw - kw) // sw + 1
+    if ph or pw:
+        padded = np.zeros((C, H + 2 * ph, Win + 2 * pw), dtype=np.float32)
+        padded[:, ph:ph + H, pw:pw + Win] = x_3d
+    else:
+        padded = x_3d
+    out = np.zeros((C, out_h, out_w), dtype=np.float32)
+    for oh in range(out_h):
+        for ow in range(out_w):
+            patch = padded[:, oh*sh:oh*sh+kh, ow*sw:ow*sw+kw]  # [C, kh, kw]
+            out[:, oh, ow] = (patch * W).sum(axis=(1, 2)) + b
+    return out
+
+
+def call_cs_python_layer(layer_dir: Path, X: np.ndarray) -> np.ndarray:
+    """Spawn `cs_python run_layer.py` for this layer with X as input.
+
+    For Gemm layers: X is [K] (single inference). The existing run_layer.py
+    handles the sharded-memcpy pattern.
+    For Conv layers: X is [N, K] (N im2col patches). The conv-specific
+    run_layer.py loops internally.
+
+    Apptainer (the SIF runtime cs_python wraps) cannot handle paths with
+    spaces in the cwd. If the build path contains spaces, stage the
+    layer dir to /tmp first, run there, then copy outputs back.
+    """
+    import shutil, tempfile
+    needs_stage = " " in str(layer_dir)
+    if needs_stage:
+        staged = Path(tempfile.mkdtemp(prefix="onnx2csl_stage_"))
+        for item in layer_dir.iterdir():
+            if item.is_dir():
+                shutil.copytree(item, staged / item.name)
+            else:
+                shutil.copy2(item, staged / item.name)
+        # v1.20: bucket-style layouts have weights.npz in the parent
+        # layer_dir (one level up from the bucket). The staged tree
+        # mirrors `layer_dir` only, so the kernel's `here.parent` lookup
+        # would fall outside /tmp. Copy parent weights.npz alongside if
+        # the local dir doesn't have one.
+        if not (staged / "weights.npz").exists():
+            parent_weights = layer_dir.parent / "weights.npz"
+            if parent_weights.exists():
+                shutil.copy2(parent_weights, staged / "weights.npz")
+        run_dir = staged
+    else:
+        run_dir = layer_dir
+    tmp_in  = run_dir / "_tmp_in.npy"
+    tmp_out = run_dir / "_tmp_out.npy"
+    np.save(tmp_in, X)
+    try:
+        subprocess.run(
+            ["cs_python", "run_layer.py", "--input", str(tmp_in), "--output", str(tmp_out)],
+            cwd=run_dir, check=True,
+        )
+        out = np.load(tmp_out)
+        if needs_stage:
+            # Copy any .tsc.npz artifact back so the user can inspect cycles.
+            tsc_src = run_dir / "_tmp_out.tsc.npz"
+            if tsc_src.exists():
+                shutil.copy2(tsc_src, layer_dir / "_tmp_out.tsc.npz")
+        return out
+    finally:
+        if needs_stage:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def call_cs_python_matmul(layer_dir: Path, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """v1.40: 2-activation variant of call_cs_python_layer for MatMul.
+
+    Same staging/spawning logic; passes A and B as separate --a/--b
+    paths since MatMul has no static weights. Session pool integration
+    is deferred to v1.41+ — current driver protocol is single-input
+    per call.
+    """
+    import shutil, tempfile
+    needs_stage = " " in str(layer_dir)
+    if needs_stage:
+        staged = Path(tempfile.mkdtemp(prefix="onnx2csl_mm_"))
+        for item in layer_dir.iterdir():
+            if item.is_dir():
+                shutil.copytree(item, staged / item.name)
+            else:
+                shutil.copy2(item, staged / item.name)
+        run_dir = staged
+    else:
+        run_dir = layer_dir
+    a_path = run_dir / "_mm_in_A.npy"
+    b_path = run_dir / "_mm_in_B.npy"
+    out_path = run_dir / "_mm_out.npy"
+    np.save(a_path, A)
+    np.save(b_path, B)
+    try:
+        subprocess.run(
+            ["cs_python", "run_layer.py",
+             "--a", str(a_path), "--b", str(b_path), "--output", str(out_path)],
+            cwd=run_dir, check=True,
+        )
+        out = np.load(out_path)
+        if needs_stage:
+            tsc_src = run_dir / "_mm_out.tsc.npz"
+            if tsc_src.exists():
+                shutil.copy2(tsc_src, layer_dir / "_mm_out.tsc.npz")
+        return out
+    finally:
+        if needs_stage:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def call_cs_python_fused_attn(layer_dir: Path,
+                              Q: np.ndarray, K: np.ndarray, V: np.ndarray) -> np.ndarray:
+    """v1.43: 3-activation variant for the fused-attention kernel.
+
+    Saves Q, K, V as separate .npy files in the layer_dir (or staged
+    /tmp dir for spaces-paths), invokes cs_python with --q/--k/--v.
+    Mirrors call_cs_python_matmul; the only differences are 3 inputs
+    instead of 2 and the run_layer.py CLI uses --q/--k/--v.
+    """
+    import shutil, tempfile
+    needs_stage = " " in str(layer_dir)
+    if needs_stage:
+        staged = Path(tempfile.mkdtemp(prefix="onnx2csl_fa_"))
+        for item in layer_dir.iterdir():
+            if item.is_dir():
+                shutil.copytree(item, staged / item.name)
+            else:
+                shutil.copy2(item, staged / item.name)
+        run_dir = staged
+    else:
+        run_dir = layer_dir
+    q_path = run_dir / "_fa_in_Q.npy"
+    k_path = run_dir / "_fa_in_K.npy"
+    v_path = run_dir / "_fa_in_V.npy"
+    out_path = run_dir / "_fa_out.npy"
+    np.save(q_path, Q); np.save(k_path, K); np.save(v_path, V)
+    try:
+        subprocess.run(
+            ["cs_python", "run_layer.py",
+             "--q", str(q_path), "--k", str(k_path), "--v", str(v_path),
+             "--output", str(out_path)],
+            cwd=run_dir, check=True,
+        )
+        out = np.load(out_path)
+        if needs_stage:
+            tsc_src = run_dir / "_fa_out.tsc.npz"
+            if tsc_src.exists():
+                shutil.copy2(tsc_src, layer_dir / "_fa_out.tsc.npz")
+        return out
+    finally:
+        if needs_stage:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def call_layer_host_only(layer_dir: Path, X: np.ndarray) -> np.ndarray:
+    """Numpy fallback that bypasses cs_python — loads weights.npz directly
+    and computes y = X @ W.T + b. Used only for verifying parser/IR
+    fidelity end-to-end without needing the SDK simulator.
+
+    v1.51: when the layer's meta.json declares dtype="fp16", performs the
+    computation in f16 and casts back to f32 for the activations dict.
+    This keeps host-only fp16 builds argmax-stable against the on-PE f16
+    kernels they shadow.
+    """
+    npz = _load_weights_cached(layer_dir)
+    is_fp16 = False
+    try:
+        meta = json.loads((layer_dir / "meta.json").read_text())
+        is_fp16 = meta.get("dtype") == "fp16"
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    if is_fp16:
+        W = npz["W"].astype(np.float16)
+        b = npz["b"].astype(np.float16)
+        X16 = X.astype(np.float16)
+        if X.ndim == 1:
+            return (W @ X16 + b).astype(np.float32)
+        return (X16 @ W.T + b[None, :]).astype(np.float32)
+    W = npz["W"].astype(np.float32)
+    b = npz["b"].astype(np.float32)
+    if X.ndim == 1:
+        return W @ X + b
+    return X @ W.T + b[None, :]
+
+
+# v1.20 Day 6: cache per-layer weights.npz contents so we don't
+# re-read from disk on every step. Keyed by layer_dir relative path.
+# A single .npz read is ~5ms; doing it 60+ times per inference (Add /
+# Div / Mul / Where / Sub / Equal / Gather all have a layer_dir
+# constant) adds 300+ ms to the host pipeline.
+_weights_cache: dict[str, dict] = {}
+
+# v1.29: cache InferenceSession per ort_fallback layer dir. Each
+# session has ~10ms warmup; one model can have dozens of fallback
+# steps that fire repeatedly (e.g. ResizeOp once per inference).
+# Keyed by str(layer_dir).
+_ort_session_cache: dict[str, object] = {}
+
+def _load_weights_cached(layer_dir: Path) -> dict:
+    key = str(layer_dir)
+    cached = _weights_cache.get(key)
+    if cached is None:
+        npz = np.load(layer_dir / "weights.npz")
+        cached = {k: npz[k] for k in npz.files}
+        _weights_cache[key] = cached
+    return cached
+
+
+def run(input_path: Path, output_path: Path, host_only: bool = False) -> None:
+    manifest = json.loads((BUILD_DIR / "manifest.json").read_text())
+    activations: dict[str, np.ndarray] = {}
+
+    # Folded constants referenced as layer inputs (ViT CLS token, etc).
+    static_path = BUILD_DIR / "static_inputs.npz"
+    if static_path.exists():
+        for name, arr in np.load(static_path).items():
+            activations[name] = arr.astype(np.float32) if arr.dtype.kind == "f" else arr
+        print(f"loaded {len(activations)} static input(s) from static_inputs.npz")
+
+    # If the model has folded static inputs (e.g. ViT's CLS token), the
+    # graph uses full [batch, ...] shapes throughout — don't strip the
+    # leading batch=1 dim. Otherwise (pure CNN/MLP) strip for the
+    # [C,H,W] / [K] convention our older orchestrator branches expect.
+    keep_batch = static_path.exists()
+    raw_path = Path(input_path)
+    input_names = manifest.get("input_tensor_names") or [manifest["input_tensor_name"]]
+    if raw_path.suffix == ".npz":
+        npz = np.load(raw_path)
+        for n in input_names:
+            arr = npz[n]
+            activations[n] = arr.astype(np.float32) if arr.dtype.kind == "f" else arr
+            print(f"input ({n}): shape={arr.shape} dtype={arr.dtype}")
+    else:
+        raw = np.load(raw_path)
+        if raw.dtype.kind == "f":
+            raw = raw.astype(np.float32)
+        # Batched CV input [N, C, H, W] with N > 1: loop over the batch
+        # dim. Each iteration runs the full per-image pipeline (the CV
+        # path uses [C, H, W] internally). Stack outputs into [N, ...].
+        if not keep_batch and raw.ndim == 4 and raw.shape[0] > 1:
+            print(f"input ({input_names[0]}): shape={raw.shape} dtype={raw.dtype}  -> batched CV loop ({raw.shape[0]} items)")
+            outs = []
+            for i in range(raw.shape[0]):
+                acts_i = dict(activations)  # fresh copy per item; static inputs preserved
+                acts_i[input_names[0]] = raw[i]
+                _run_steps(acts_i, manifest, host_only)
+                final_name = manifest.get("output_tensor_name")
+                outs.append(acts_i[final_name])
+            final = np.stack(outs, axis=0)
+            np.save(output_path, final)
+            print(f"output ({manifest['output_tensor_name']}): {output_path} shape={final.shape}")
+            return
+        if raw.dtype.kind == "f" and not keep_batch:
+            if raw.ndim == 4 and raw.shape[0] == 1:
+                raw = raw[0]
+            elif raw.ndim == 2 and raw.shape[0] == 1 and len(input_names) == 1:
+                raw = raw[0]
+        activations[input_names[0]] = raw
+        print(f"input ({input_names[0]}): shape={raw.shape} dtype={raw.dtype}")
+
+    _run_steps(activations, manifest, host_only)
+    out_name = manifest.get("output_tensor_name") or (manifest["steps"][-1].get("output") if manifest["steps"] else "")
+    final = activations[out_name]
+    np.save(output_path, final)
+    print(f"output ({out_name}): {output_path} shape={final.shape}")
+    return
+
+
+def _run_steps(activations: dict, manifest: dict, host_only: bool) -> None:
+    """Run all manifest steps, mutating activations in place."""
+    static_path = BUILD_DIR / "static_inputs.npz"
+    for step in manifest["steps"]:
+        op = step["op"]
+        ins = step.get("inputs", [])
+        out_name = step.get("output", "")
+
+        def _read(name):
+            if name not in activations:
+                raise RuntimeError(f"step {step.get('name')!r} ({op}): activation {name!r} not in dict (have {sorted(activations)})")
+            return activations[name]
+
+        if op == "Conv":
+            kh = step["kernel_h"]; kw = step["kernel_w"]
+            sh = step["stride_h"]; sw = step["stride_w"]
+            ph = step["pad_h"];    pw = step["pad_w"]
+            in_c = step["in_channels"]; out_c = step["out_channels"]
+            x = _read(ins[0])
+            # Accept [C,H,W] (CV-stripped) or [batch,C,H,W] (transformer/ViT).
+            if x.ndim == 4 and x.shape[1] == in_c:
+                bsz = x.shape[0]
+                Ys = []
+                for b in range(bsz):
+                    cols, out_h, out_w = im2col(x[b], kh, kw, sh, sw, ph, pw)
+                    layer_dir = BUILD_DIR / step["layer_dir"]
+                    Yb = call_layer_host_only(layer_dir, cols) if host_only else call_kernel_session(layer_dir, cols)
+                    if host_only:
+                        meta = json.loads((layer_dir / "meta.json").read_text())
+                        Yb = Yb[:, :meta["M_real"]]
+                    Ys.append(Yb.T.reshape(out_c, out_h, out_w))
+                y = np.stack(Ys, axis=0)
+            else:
+                if x.shape[0] != in_c:
+                    raise RuntimeError(f"Conv input channels {x.shape[0]} != {in_c}")
+                cols, out_h, out_w = im2col(x, kh, kw, sh, sw, ph, pw)
+                layer_dir = BUILD_DIR / step["layer_dir"]
+                Y = call_layer_host_only(layer_dir, cols) if host_only else call_kernel_session(layer_dir, cols)
+                if host_only:
+                    meta = json.loads((layer_dir / "meta.json").read_text())
+                    Y = Y[:, :meta["M_real"]]
+                y = Y.T.reshape(out_c, out_h, out_w)
+            # v1.45: apply Conv-fused activation (parser folded an
+            # adjacent ReluLayer/ClipLayer into the ConvLayer).
+            fused_relu = bool(step.get("fused_relu", False))
+            fused_clip_max = step.get("fused_clip_max")
+            if fused_relu:
+                y = np.maximum(y, 0.0)
+            if fused_clip_max is not None:
+                y = np.minimum(y, float(fused_clip_max))
+            activations[out_name] = y
+            tag = ""
+            if fused_relu:
+                tag = "+relu" if fused_clip_max is None else f"+clip[0,{fused_clip_max}]"
+            print(f"  {step['layer_dir']} (Conv{tag}): {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "DepthwiseConv":
+            kh = step["kernel_h"]; kw = step["kernel_w"]
+            sh = step["stride_h"]; sw = step["stride_w"]
+            ph = step["pad_h"];    pw = step["pad_w"]
+            C = step["channels"]
+            x = _read(ins[0])
+            # Accept [C,H,W] (CV-stripped) or [batch,C,H,W] (keep_batch
+            # path used by MobileNetV2 with static_inputs.npz). For 4D,
+            # loop over the leading batch dim and stack — same pattern
+            # as the Conv handler above.
+            if x.ndim == 4 and x.shape[1] == C:
+                bsz = x.shape[0]
+                layer_dir = BUILD_DIR / step["layer_dir"]
+                on_pe_here = step.get("on_pe", False) and not host_only
+                Ys = []
+                for b in range(bsz):
+                    xb = x[b]
+                    if on_pe_here:
+                        K = kh * kw
+                        Cn, H, W = xb.shape
+                        out_h = (H + 2*ph - kh) // sh + 1
+                        out_w = (W + 2*pw - kw) // sw + 1
+                        if ph or pw:
+                            padded = np.zeros((C, H + 2*ph, W + 2*pw), dtype=np.float32)
+                            padded[:, ph:ph+H, pw:pw+W] = xb
+                        else:
+                            padded = xb
+                        cols = np.zeros((out_h * out_w, C, K), dtype=np.float32)
+                        idx = 0
+                        for oh in range(out_h):
+                            for ow in range(out_w):
+                                cols[idx] = padded[:, oh*sh:oh*sh+kh, ow*sw:ow*sw+kw].reshape(C, K)
+                                idx += 1
+                        Yb = call_cs_python_layer(layer_dir, cols)
+                        Ys.append(Yb.T.reshape(C, out_h, out_w))
+                    else:
+                        npz = _load_weights_cached(layer_dir)
+                        Ys.append(depthwise_conv(xb, npz["W"], npz["b"], kh, kw, sh, sw, ph, pw))
+                y = np.stack(Ys, axis=0)
+                activations[out_name] = y
+                print(f"  {step['layer_dir']} (DepthwiseConv{'/on-PE' if on_pe_here else ''}): {ins[0]} -> {out_name} shape={y.shape}")
+                continue
+            if x.shape[0] != C:
+                raise RuntimeError(f"DepthwiseConv input channels {x.shape[0]} != {C}")
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            on_pe = step.get("on_pe", False) and not host_only
+            if on_pe:
+                # Build per-channel im2col patches: [N, C, K]. Each spatial
+                # position has C parallel patches (one per channel). PE c
+                # gets row [N, c, :] -> per-call slice [C, K].
+                K = kh * kw
+                Cn, H, W = x.shape
+                out_h = (H + 2*ph - kh) // sh + 1
+                out_w = (W + 2*pw - kw) // sw + 1
+                if ph or pw:
+                    padded = np.zeros((C, H + 2*ph, W + 2*pw), dtype=np.float32)
+                    padded[:, ph:ph+H, pw:pw+W] = x
+                else:
+                    padded = x
+                cols = np.zeros((out_h * out_w, C, K), dtype=np.float32)
+                idx = 0
+                for oh in range(out_h):
+                    for ow in range(out_w):
+                        cols[idx] = padded[:, oh*sh:oh*sh+kh, ow*sw:ow*sw+kw].reshape(C, K)
+                        idx += 1
+                Y = call_cs_python_layer(layer_dir, cols)  # [N, C]
+                y = Y.T.reshape(C, out_h, out_w)
+            else:
+                npz = _load_weights_cached(layer_dir)
+                y = depthwise_conv(x, npz["W"], npz["b"], kh, kw, sh, sw, ph, pw)
+            activations[out_name] = y
+            print(f"  {step['layer_dir']} (DepthwiseConv{'/on-PE' if on_pe else ''}): {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Gemm":
+            x = _read(ins[0])
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            meta = json.loads((layer_dir / "meta.json").read_text())
+            M_real = int(meta["M_real"])
+            is_fp16 = step.get("dtype", "fp32") == "fp16"
+            if host_only:
+                # Preserve leading dims for batched/sequence inputs (transformer MLPs).
+                orig_shape = x.shape
+                if x.ndim >= 3:
+                    x_flat = x.reshape(-1, x.shape[-1])
+                    y = call_layer_host_only(layer_dir, x_flat)
+                    y = y[:, :M_real]
+                    y = y.reshape(*orig_shape[:-1], M_real)
+                else:
+                    y = call_layer_host_only(layer_dir, x)
+                    y = y[..., :M_real]
+            else:
+                # cs_python path. v1.36: persistent session pool — one
+                # cs_python child per layer_dir keeps SdkRuntime warm
+                # across calls. v1.51.5: pool now handles fp16 too via
+                # _load_gemm_fp16/_run_gemm_fp16 inside the driver
+                # script (selected by meta["dtype"]). Same protocol as
+                # fp32 — caller doesn't see the difference.
+                orig_shape = x.shape
+                if x.ndim >= 2:
+                    x_flat = x.reshape(-1, x.shape[-1]).astype(np.float32, copy=False)
+                    Y = call_kernel_session(layer_dir, x_flat)
+                    y = Y[:, :M_real].reshape(*orig_shape[:-1], M_real)
+                else:
+                    y = call_kernel_session(layer_dir, x.reshape(1, -1).astype(np.float32, copy=False))[0, :M_real]
+            activations[out_name] = y
+            tag = " /fp16" if is_fp16 else ""
+            print(f"  {step['layer_dir']} (Gemm{tag}): {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "FusedMlp":
+            # v1.65 Day 5: y = W2 @ ReLU(W1 @ x + b1) + b2 in ONE launch.
+            # Replaces 3 separate steps (Gemm, Relu, Gemm) -- saves
+            # the inter-Gemm host roundtrip + ReLU pass.
+            x = _read(ins[0])
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            meta = json.loads((layer_dir / "meta.json").read_text())
+            in_dim    = int(meta["in_dim"])
+            out_dim   = int(meta["out_dim"])
+            inter_dim = int(meta["inter_dim"])
+            # v1.65 Day 18 #1c Phase 1: when activation is GELU and no
+            # GELU-capable kernel was emitted, promote to host_only.
+            # Phase 3 added the GELU 2D kernel variant — if the per-step
+            # meta.activation matches a kernel file the emit wrote, the
+            # pool path is safe. Otherwise force host.
+            step_act = step.get("activation", meta.get("activation", "relu"))
+            kernel_supports_act = (
+                meta.get("kernel_kind") == "fused_mlp_2d" or step_act == "relu"
+            )
+            if step_act != "relu" and not kernel_supports_act:
+                host_only = True
+            if host_only:
+                weights = np.load(layer_dir / "weights.npz")
+                W1 = weights["W1"].astype(np.float32)
+                b1 = weights["b1"].astype(np.float32)
+                W2 = weights["W2"].astype(np.float32)
+                b2 = weights["b2"].astype(np.float32)
+                orig_shape = x.shape
+                x_flat = x.reshape(-1, in_dim) if x.ndim >= 2 else x.reshape(1, in_dim)
+                # Apples-to-apples with the f16 kernel: cast inputs first.
+                if step.get("dtype") == "fp16":
+                    x_flat = x_flat.astype(np.float16).astype(np.float32)
+                    W1 = W1.astype(np.float16).astype(np.float32)
+                    b1 = b1.astype(np.float16).astype(np.float32)
+                    W2 = W2.astype(np.float16).astype(np.float32)
+                    b2 = b2.astype(np.float16).astype(np.float32)
+                # v1.65 Day 18 #1c: activation is read from the manifest
+                # step (default "relu" for back-compat). GELU uses the
+                # exact erf-based form, matching nn.GELU(approximate='none').
+                activation = step.get("activation", "relu")
+                pre_act = x_flat @ W1.T + b1
+                if activation == "gelu":
+                    from scipy.special import erf as _erf
+                    h = pre_act * 0.5 * (1.0 + _erf(pre_act / np.sqrt(2.0)))
+                else:
+                    h = np.maximum(pre_act, 0.0)
+                y_flat = h @ W2.T + b2
+                if x.ndim >= 2:
+                    y = y_flat.reshape(*orig_shape[:-1], out_dim)
+                else:
+                    y = y_flat.reshape(out_dim)
+            else:
+                # Pool path: _load_fused_mlp_fp16 + _run_fused_mlp_fp16
+                # for 1D-row-sharded kernel (single row per call), OR
+                # _load_fused_mlp_2d_fp16 + _run_fused_mlp_2d_fp16 for
+                # the 2D-grid variant (v1.65 Day 16; takes B rows per
+                # call where B is the compiled batch size).
+                is_2d = meta.get("kernel_kind") == "fused_mlp_2d"
+                kernel_B = int(meta.get("B", 1)) if is_2d else 1
+                orig_shape = x.shape
+                if x.ndim == 1:
+                    x_flat = x.reshape(1, in_dim).astype(np.float32, copy=False)
+                elif x.ndim >= 2 and x.shape[-1] == in_dim:
+                    x_flat = x.reshape(-1, in_dim).astype(np.float32, copy=False)
+                else:
+                    raise RuntimeError(f"FusedMlp: x.shape {x.shape} incompatible with in_dim={in_dim}")
+                rows = x_flat.shape[0]
+                Y = np.zeros((rows, out_dim), dtype=np.float32)
+                # Chunk in groups of kernel_B (B=1 for 1D path).
+                for r0 in range(0, rows, kernel_B):
+                    chunk = x_flat[r0:r0 + kernel_B]
+                    yi = call_kernel_session(layer_dir, chunk)
+                    n = chunk.shape[0]
+                    # yi shape: (n, out_dim) for 2D path (trimmed by _run);
+                    # (out_dim,) or (1, out_dim) for 1D path.
+                    if yi.ndim == 1:
+                        Y[r0] = yi[:out_dim]
+                    else:
+                        Y[r0:r0 + n] = yi[:n, :out_dim]
+                if x.ndim == 1:
+                    y = Y[0]
+                else:
+                    y = Y.reshape(*orig_shape[:-1], out_dim)
+            activations[out_name] = y
+            tag = " /2d" if (not host_only and meta.get("kernel_kind") == "fused_mlp_2d") else ""
+            print(f"  {step['layer_dir']} (FusedMlp{tag}): {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "FusedLnAdd":
+            # v1.65 Day 11: y = LayerNorm(x + residual). One launch
+            # instead of two (ResidualAdd + LayerNorm). inputs[0] is x,
+            # inputs[1] is residual.
+            x_in = _read(ins[0])
+            r_in = _read(ins[1])
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            npz = _load_weights_cached(layer_dir)
+            on_pe_lna = bool(step.get("on_pe", False)) and not host_only
+            buckets = step.get("kernel_buckets") or (
+                [step["kernel_N"]] if step.get("kernel_N") is not None else []
+            )
+            if on_pe_lna:
+                D = int(step["D"])
+                if x_in.shape != r_in.shape or x_in.shape[-1] != D:
+                    on_pe_lna = False
+            if on_pe_lna:
+                orig_shape = x_in.shape
+                x_flat = x_in.reshape(-1, D).astype(np.float32, copy=False)
+                r_flat = r_in.reshape(-1, D).astype(np.float32, copy=False)
+                rows = x_flat.shape[0]
+                # Pick smallest bucket whose N == rows; otherwise fall back.
+                chosen_N = None
+                for N in buckets:
+                    if N == rows:
+                        chosen_N = N
+                        break
+                if chosen_N is None:
+                    # Try a bucket where rows is a multiple — chunk in
+                    # bucket-sized strides. Pick the largest bucket that
+                    # divides rows.
+                    for N in sorted(buckets, reverse=True):
+                        if rows % N == 0:
+                            chosen_N = N
+                            break
+                if chosen_N is None:
+                    on_pe_lna = False
+            if on_pe_lna:
+                bucket_dir = layer_dir / f"n{chosen_N}"
+                if not bucket_dir.exists():
+                    bucket_dir = layer_dir
+                Y_chunks = []
+                for r0 in range(0, rows, chosen_N):
+                    xb = x_flat[r0:r0+chosen_N]
+                    rb = r_flat[r0:r0+chosen_N]
+                    stack = np.stack([xb, rb], axis=0)
+                    yb = call_kernel_session(bucket_dir, stack)
+                    Y_chunks.append(yb)
+                y = np.concatenate(Y_chunks, axis=0).reshape(orig_shape).astype(np.float32, copy=False)
+            else:
+                eps = float(step.get("epsilon", 1e-5))
+                summed = (x_in.astype(np.float32) + r_in.astype(np.float32))
+                if step.get("dtype") == "fp16":
+                    summed = summed.astype(np.float16).astype(np.float32)
+                y = layernorm(summed, npz["gamma"], npz["beta"], axis=-1, eps=eps)
+            activations[out_name] = y
+            tag = f"/on-PE n{chosen_N}" if on_pe_lna else ""
+            print(f"  FusedLnAdd{tag}: {ins[0]}+{ins[1]} -> {out_name} shape={y.shape}")
+
+        elif op == "Relu":
+            x = _read(ins[0])
+            y = np.maximum(x, 0.0)
+            activations[out_name] = y
+            print(f"  Relu: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "MaxPool":
+            x = _read(ins[0])
+            kh = step["kernel_h"]; kw = step["kernel_w"]
+            sh = step["stride_h"]; sw = step["stride_w"]
+            ph = step["pad_h"];    pw = step["pad_w"]
+            # Accept (C,H,W) or (B,C,H,W). For 4D, loop and stack.
+            if x.ndim == 4:
+                y = np.stack([maxpool(x[b], kh, kw, sh, sw, ph, pw) for b in range(x.shape[0])], axis=0)
+            else:
+                y = maxpool(x, kh, kw, sh, sw, ph, pw)
+            activations[out_name] = y
+            print(f"  MaxPool: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "AvgPool":
+            x = _read(ins[0])
+            kh = step["kernel_h"]; kw = step["kernel_w"]
+            sh = step["stride_h"]; sw = step["stride_w"]
+            ph = step["pad_h"];    pw = step["pad_w"]
+            cip = step.get("count_include_pad", False)
+            if x.ndim == 4:
+                y = np.stack(
+                    [avgpool(x[b], kh, kw, sh, sw, ph, pw, count_include_pad=cip)
+                     for b in range(x.shape[0])], axis=0)
+            else:
+                y = avgpool(x, kh, kw, sh, sw, ph, pw, count_include_pad=cip)
+            activations[out_name] = y
+            print(f"  AvgPool: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Softmax":
+            x = _read(ins[0])
+            axis = step.get("axis", -1)
+            if axis < 0:
+                axis = x.ndim + axis
+            on_pe_softmax = bool(step.get("on_pe", False)) and not host_only
+            # On-PE kernel is row-wise, so only the last-axis case maps directly.
+            if on_pe_softmax and axis == x.ndim - 1 and x.shape[-1] == int(step.get("kernel_D", -1)):
+                kN = int(step["kernel_N"]); kD = int(step["kernel_D"])
+                kernel_dir = BUILD_DIR / step["layer_dir"]
+                n_rows = int(np.prod(x.shape[:-1]))
+                flat = x.reshape(n_rows, kD).astype(np.float32, copy=False)
+                full_tiles = n_rows // kN
+                tail = n_rows - full_tiles * kN
+                out_chunks: list[np.ndarray] = []
+                tsc_max = 0
+                for t in range(full_tiles):
+                    chunk = flat[t * kN:(t + 1) * kN]
+                    # v1.41 attempted to flip back to call_kernel_session;
+                    # mixed-kind multi-simfab still crashed under prewarm.
+                    # See Erf branch above. Stays per-call until silicon.
+                    y_chunk = call_cs_python_layer(kernel_dir, chunk)
+                    out_chunks.append(y_chunk)
+                    tsc_path = kernel_dir / "_tmp_out.tsc.npz"
+                    if tsc_path.exists():
+                        try:
+                            elapsed = np.load(tsc_path)["elapsed"]
+                            tsc_max = max(tsc_max, int(elapsed.max()))
+                        except Exception:
+                            pass
+                if tail > 0:
+                    # Pad rows with zeros up to kN; softmax of zeros is uniform 1/D
+                    # (independent per-row, so doesn't affect real rows).
+                    pad = np.zeros((kN - tail, kD), dtype=np.float32)
+                    padded = np.concatenate([flat[full_tiles * kN:], pad], axis=0)
+                    y_pad = call_cs_python_layer(kernel_dir, padded)
+                    out_chunks.append(y_pad[:tail])
+                y_flat = np.concatenate(out_chunks, axis=0)
+                y = y_flat.reshape(x.shape)
+                activations[out_name] = y
+                tag = f"/on-PE n{kN}d{kD} rows={n_rows} tiles={full_tiles}+{1 if tail else 0}tail"
+                print(f"  Softmax{tag}: {ins[0]} -> {out_name} shape={y.shape}  per-PE max_cyc={tsc_max}")
+            else:
+                y = softmax(x, axis=axis if axis >= 0 else -1)
+                activations[out_name] = y
+                if step.get("on_pe", False):
+                    print(f"  Softmax (on_pe shape mismatch -> host): {ins[0]} -> {out_name} shape={y.shape}")
+                else:
+                    print(f"  Softmax: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Clip":
+            x = _read(ins[0])
+            mn = step.get("min", float("-inf"))
+            mx = step.get("max", float("inf"))
+            y = np.clip(x, mn, mx).astype(np.float32, copy=False)
+            activations[out_name] = y
+            print(f"  Clip[{mn}, {mx}]: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Concat":
+            arrays = [_read(n) for n in ins]
+            axis = step.get("axis", 1)
+            if not static_path.exists() and all(a.ndim == 3 for a in arrays) and axis == 1:
+                axis = 0
+            # v1.22 batch-aware fix: ONNX exports often emit CLS-token /
+            # positional-embedding constants at batch=1 (e.g. [1,1,768])
+            # while activations carry the runtime batch ([B,196,768]).
+            # Concat along axis>0 requires axis-0 to match — tile any
+            # batch=1 operand up to the max batch in the input list.
+            ndims = {a.ndim for a in arrays}
+            if axis != 0 and len(ndims) == 1 and ndims.pop() >= 2:
+                max_b = max(a.shape[0] for a in arrays)
+                if max_b > 1:
+                    arrays = [
+                        np.broadcast_to(a, (max_b,) + a.shape[1:]).copy()
+                        if a.shape[0] == 1 and a.shape[0] != max_b else a
+                        for a in arrays
+                    ]
+            # Don't force-cast: shape-vector Concat is int64, feature
+            # Concat is float — let numpy infer.
+            y = np.concatenate(arrays, axis=axis)
+            activations[out_name] = y
+            print(f"  Concat[axis={axis}]: {ins} -> {out_name} shape={y.shape} dtype={y.dtype}")
+
+        elif op == "Identity":
+            activations[out_name] = _read(ins[0])
+            print(f"  Identity: {ins[0]} -> {out_name}")
+
+        elif op == "Gelu":
+            x = _read(ins[0])
+            on_pe_gelu = bool(step.get("on_pe", False)) and not host_only
+            if on_pe_gelu:
+                # v1.65 Day 10 follow-up: route through the polynomial
+                # kernel session. Shape-match: chunk the input into
+                # [kernel_N, D] tiles; flatten leading dims, run, restore.
+                kN = int(step["kernel_N"]); D = int(step["D"])
+                layer_dir = BUILD_DIR / step["layer_dir"]
+                orig_shape = x.shape
+                if x.shape[-1] != D:
+                    on_pe_gelu = False
+            if on_pe_gelu:
+                # Flatten leading dims into N_total; chunk by kN rows.
+                x_flat = x.reshape(-1, D).astype(np.float32, copy=False)
+                N_total = x_flat.shape[0]
+                Y = np.zeros_like(x_flat)
+                for r0 in range(0, N_total, kN):
+                    r1 = min(r0 + kN, N_total)
+                    chunk_rows = r1 - r0
+                    if chunk_rows < kN:
+                        padded = np.zeros((kN, D), dtype=np.float32)
+                        padded[:chunk_rows] = x_flat[r0:r1]
+                        Y_chunk = call_kernel_session(layer_dir, padded)
+                        Y[r0:r1] = Y_chunk[:chunk_rows]
+                    else:
+                        Y[r0:r1] = call_kernel_session(layer_dir, x_flat[r0:r1])
+                y = Y.reshape(orig_shape)
+            else:
+                y = gelu(x, approximate=step.get("approximate", "none"))
+            activations[out_name] = y
+            tag = " /on-PE" if on_pe_gelu else ""
+            print(f"  Gelu[{step.get('approximate','none')}{tag}]: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "LayerNorm":
+            x = _read(ins[0])
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            npz = _load_weights_cached(layer_dir)
+            # --host-only forces numpy LN even when an on-PE kernel was
+            # compiled — useful for fast bit-exact verification without
+            # the simulator round-trip (which is ~1s/PE on WSL).
+            on_pe = step.get("on_pe", False) and not host_only
+            # v1.20: kernel_buckets list (multiple seq_len variants compiled
+            # at emit time). Pick the smallest bucket whose N >= runtime
+            # seq_len. v1.18 single-bucket builds expose kernel_N only.
+            buckets = step.get("kernel_buckets") or (
+                [step["kernel_N"]] if step.get("kernel_N") is not None else []
+            )
+            if x.ndim >= 2:
+                seq_len_at_runtime = int(x.shape[-2])
+            else:
+                seq_len_at_runtime = 1
+            chosen_N = None
+            for N in buckets:
+                if N == seq_len_at_runtime:
+                    chosen_N = N
+                    break
+            if on_pe and chosen_N is None:
+                avail = ",".join(str(N) for N in buckets)
+                print(f"  LayerNorm fallback to host: no exact bucket for seq={seq_len_at_runtime} (have [{avail}])")
+                on_pe = False
+            if on_pe:
+                orig_shape = x.shape
+                D = int(npz["gamma"].shape[-1])
+                x_flat = x.reshape(-1, D)
+                # Per-bucket dir is layer_dir / f"n{N}" when buckets exist;
+                # for single-bucket back-compat the kernel files live in
+                # layer_dir directly.
+                bucket_dir = layer_dir / f"n{chosen_N}"
+                if not bucket_dir.exists():
+                    bucket_dir = layer_dir
+                # v1.21 Cut 1.5: route through the persistent cs_python
+                # session (one mount + N launches, vs N mounts in the
+                # legacy path). On shape conflict (different bucket
+                # already opened, Simfabric singleton) fall back to the
+                # legacy per-call path so mixed-shape inferences still
+                # work — just slower.
+                weights_path = layer_dir / "weights.npz"
+                def _ln_dispatch(chunk: "np.ndarray") -> "np.ndarray":
+                    # v1.51.5: persistent LN session pool now handles
+                    # fp16 too — handle_ln in _LN_SESSION_DRIVER reads
+                    # meta["dtype"] from the bucket's meta.json and
+                    # picks the f16 pack/unpack siblings. Same caller
+                    # contract as fp32. On simfab-singleton shape
+                    # conflict (e.g. mixed-shape inferences), fall
+                    # back to per-call cs_python — the bucket's
+                    # run_layer.py is dtype-aware too.
+                    try:
+                        return call_layernorm_session(bucket_dir, weights_path, chunk)
+                    except RuntimeError as e:
+                        if "simfab singleton" in str(e):
+                            print(f"  [ln_session] shape conflict, falling back to per-call cs_python: {e}")
+                            return call_cs_python_layer(bucket_dir, chunk)
+                        raise
+
+                if x_flat.shape[0] != chosen_N:
+                    # Multi-batch (or partial) — loop in chunks of bucket size.
+                    out_chunks = []
+                    for b_off in range(0, x_flat.shape[0], chosen_N):
+                        chunk = x_flat[b_off:b_off + chosen_N]
+                        if chunk.shape[0] != chosen_N:
+                            out_chunks.append(layernorm(chunk, npz["gamma"], npz["beta"],
+                                                       axis=-1, eps=step.get("epsilon", 1e-5)))
+                        else:
+                            out_chunks.append(_ln_dispatch(chunk))
+                    y_flat = np.concatenate(out_chunks, axis=0)
+                else:
+                    y_flat = _ln_dispatch(x_flat)
+                y = y_flat.reshape(orig_shape).astype(np.float32, copy=False)
+            else:
+                y = layernorm(x, npz["gamma"], npz["beta"],
+                              axis=step.get("axis", -1), eps=step.get("epsilon", 1e-5))
+            activations[out_name] = y
+            tag = f"/on-PE n{chosen_N}" if on_pe else ""
+            print(f"  LayerNorm{tag}: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Transpose":
+            x = _read(ins[0])
+            perm = step.get("perm") or list(range(x.ndim))[::-1]
+            y = np.ascontiguousarray(np.transpose(x, perm))
+            activations[out_name] = y
+            print(f"  Transpose[{perm}]: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "FusedAttention":
+            Q  = _read(ins[0])
+            K_input = _read(ins[1])  # may be K [N_k, d_k] or K^T [d_k, N_k]
+            V  = _read(ins[2])
+            scale = float(step.get("scale", 1.0))
+            on_pe_fa = bool(step.get("on_pe", False)) and not host_only
+            if on_pe_fa:
+                kN_q = int(step["kernel_N_q"]); kN_k = int(step["N_k"])
+                kd_k = int(step["d_k"]);        kd_v = int(step["d_v"])
+                kernel_dir = BUILD_DIR / step["layer_dir"]
+                # Resolve K to standard [N_k, d_k] (kernel will re-transpose)
+                if K_input.shape[-2:] == (kd_k, kN_k):
+                    K = np.swapaxes(K_input, -1, -2)
+                elif K_input.shape[-2:] == (kN_k, kd_k):
+                    K = K_input
+                else:
+                    on_pe_fa = False
+                if on_pe_fa and (V.shape[-2:] != (kN_k, kd_v) or Q.shape[-1] != kd_k):
+                    on_pe_fa = False
+            if on_pe_fa:
+                # Flatten leading batch+head dims; broadcast K/V if needed
+                q_lead = Q.shape[:-2]
+                N_q_real = Q.shape[-2]
+                Q_flat = Q.reshape(-1, N_q_real, kd_k).astype(np.float32, copy=False)
+                K_flat = K.reshape(-1, kN_k, kd_k).astype(np.float32, copy=False)
+                V_flat = V.reshape(-1, kN_k, kd_v).astype(np.float32, copy=False)
+                flat_batch = Q_flat.shape[0]
+                if K_flat.shape[0] != flat_batch:
+                    K_flat = np.broadcast_to(K_flat, (flat_batch, kN_k, kd_k)).copy()
+                if V_flat.shape[0] != flat_batch:
+                    V_flat = np.broadcast_to(V_flat, (flat_batch, kN_k, kd_v)).copy()
+                out_list = []
+                tsc_max = 0
+                for i in range(flat_batch):
+                    qi = Q_flat[i]; ki = K_flat[i]; vi = V_flat[i]
+                    full_tiles = N_q_real // kN_q
+                    tail = N_q_real - full_tiles * kN_q
+                    row_chunks = []
+                    for t in range(full_tiles):
+                        q_chunk = qi[t * kN_q:(t + 1) * kN_q]
+                        y_chunk = call_cs_python_fused_attn(kernel_dir, q_chunk, ki, vi)
+                        row_chunks.append(y_chunk)
+                        tsc_path = kernel_dir / "_fa_out.tsc.npz"
+                        if tsc_path.exists():
+                            try:
+                                elapsed = np.load(tsc_path)["elapsed"]
+                                tsc_max = max(tsc_max, int(elapsed.max()))
+                            except Exception:
+                                pass
+                    if tail > 0:
+                        pad = np.zeros((kN_q - tail, kd_k), dtype=np.float32)
+                        padded_q = np.concatenate([qi[full_tiles * kN_q:], pad], axis=0)
+                        y_pad = call_cs_python_fused_attn(kernel_dir, padded_q, ki, vi)
+                        row_chunks.append(y_pad[:tail])
+                    out_list.append(np.concatenate(row_chunks, axis=0))
+                y_stack = np.stack(out_list, axis=0)
+                y = y_stack.reshape(*q_lead, N_q_real, kd_v)
+                activations[out_name] = y
+                print(f"  FusedAttention/on-PE: Q={Q.shape} K={K_input.shape} V={V.shape} -> {y.shape}  per-PE max_cyc={tsc_max}")
+            else:
+                # Host fallback: replicate the original 3-op semantics
+                scores = np.matmul(Q, K_input)
+                if scale != 1.0:
+                    scores = scores * scale
+                from scipy.special import softmax as _sm
+                probs = _sm(scores, axis=-1).astype(np.float32, copy=False)
+                y = np.matmul(probs, V).astype(np.float32, copy=False)
+                activations[out_name] = y
+                print(f"  FusedAttention (host): Q={Q.shape} K={K_input.shape} V={V.shape} -> {y.shape}")
+
+        elif op == "MatMul":
+            a = _read(ins[0])
+            b = _read(ins[1])
+            on_pe_mm = bool(step.get("on_pe", False)) and not host_only
+            # v1.60 SUMMA short-circuit. If the step was emitted with the
+            # summa flag AND the runtime shapes match exactly the SUMMA
+            # grid (M=Mt*P, K=Kt*P, N=Nt*P), route through the SUMMA
+            # kernel dir. Otherwise fall through (host on shape mismatch
+            # OR existing row-shard path if matmul-on-pe also configured).
+            if on_pe_mm and step.get("summa", False):
+                eM = int(step["expected_M"]); eK = int(step["expected_K"]); eN = int(step["expected_N"])
+                shape_ok = (a.ndim == 2 and b.ndim == 2 and
+                            a.shape == (eM, eK) and b.shape == (eK, eN))
+                if shape_ok:
+                    kernel_dir = BUILD_DIR / step["layer_dir"]
+                    y = call_cs_python_matmul(kernel_dir,
+                                              a.astype(np.float32, copy=False),
+                                              b.astype(np.float32, copy=False))
+                    activations[out_name] = y
+                    tsc_max = 0
+                    tsc_path = kernel_dir / "_mm_out.tsc.npz"
+                    if tsc_path.exists():
+                        try:
+                            elapsed = np.load(tsc_path)["elapsed"]
+                            tsc_max = int(elapsed.max())
+                        except Exception:
+                            pass
+                    print(f"  MatMul/SUMMA P={step['P']} Mt={step['Mt']} Kt={step['Kt']} Nt={step['Nt']}: "
+                          f"a={a.shape} b={b.shape} -> {y.shape}  per-PE max_cyc={tsc_max}")
+                    continue
+                else:
+                    print(f"  MatMul/SUMMA shape mismatch (got {a.shape}@{b.shape}, expected ({eM},{eK})@({eK},{eN})) -> host")
+                    y = np.matmul(a, b).astype(np.float32, copy=False)
+                    activations[out_name] = y
+                    continue
+            if on_pe_mm:
+                kN = int(step["kernel_N"]); kK = int(step["K"]); kM = int(step["M"])
+                kernel_dir = BUILD_DIR / step["layer_dir"]
+                # Flatten leading batch dims to (rows, K). MatMul preserves
+                # leading dims of A and broadcasts/expands B's leading
+                # dims via numpy semantics. The kernel handles 2D x 2D;
+                # we tile the batch.
+                if a.ndim < 2 or b.ndim < 2 or a.shape[-1] != kK or b.shape[-2] != kK or b.shape[-1] != kM:
+                    # Shape mismatch -> host fallback (graceful)
+                    y = np.matmul(a, b).astype(np.float32, copy=False)
+                    activations[out_name] = y
+                    print(f"  MatMul (on_pe shape mismatch -> host): a={a.shape} b={b.shape} -> {y.shape}")
+                else:
+                    a2 = a.reshape(-1, kK)
+                    n_rows = a2.shape[0]
+                    # B can be either (K, M) shared across batch, or
+                    # batched with leading dims matching a. Handle the
+                    # two common cases:
+                    if b.ndim == 2:
+                        # shared B across all rows
+                        full_tiles = n_rows // kN
+                        tail = n_rows - full_tiles * kN
+                        out_chunks: list[np.ndarray] = []
+                        tsc_max = 0
+                        for t in range(full_tiles):
+                            chunk = a2[t * kN:(t + 1) * kN]
+                            y_chunk = call_cs_python_matmul(kernel_dir, chunk, b.astype(np.float32, copy=False))
+                            out_chunks.append(y_chunk)
+                            tsc_path = kernel_dir / "_mm_out.tsc.npz"
+                            if tsc_path.exists():
+                                try:
+                                    elapsed = np.load(tsc_path)["elapsed"]
+                                    tsc_max = max(tsc_max, int(elapsed.max()))
+                                except Exception:
+                                    pass
+                        if tail > 0:
+                            pad = np.zeros((kN - tail, kK), dtype=np.float32)
+                            padded_a = np.concatenate([a2[full_tiles * kN:], pad], axis=0)
+                            y_pad = call_cs_python_matmul(kernel_dir, padded_a, b.astype(np.float32, copy=False))
+                            out_chunks.append(y_pad[:tail])
+                        y_flat = np.concatenate(out_chunks, axis=0)
+                        y = y_flat.reshape(*a.shape[:-1], kM)
+                    else:
+                        # Batched B: align A and B leading dims, run per
+                        # batch row. Slow path; covers attention (B, H, N, K) @ (B, H, K, M).
+                        b_leading = b.shape[:-2]
+                        a_leading = a.shape[:-2]
+                        if b_leading != a_leading:
+                            # numpy broadcast — flatten to common batch
+                            try:
+                                b_full = np.broadcast_to(b, a_leading + b.shape[-2:]).copy()
+                            except ValueError:
+                                y = np.matmul(a, b).astype(np.float32, copy=False)
+                                activations[out_name] = y
+                                print(f"  MatMul (batched broadcast incompatible -> host): a={a.shape} b={b.shape}")
+                                continue
+                        else:
+                            b_full = b
+                        flat_batch = int(np.prod(a_leading))
+                        a_flat = a.reshape(flat_batch, a.shape[-2], a.shape[-1])
+                        b_flat = b_full.reshape(flat_batch, b_full.shape[-2], b_full.shape[-1])
+                        out_list = []
+                        tsc_max = 0
+                        for i in range(flat_batch):
+                            ai = a_flat[i].astype(np.float32, copy=False)
+                            bi = b_flat[i].astype(np.float32, copy=False)
+                            n_rows = ai.shape[0]
+                            full_tiles = n_rows // kN
+                            tail = n_rows - full_tiles * kN
+                            row_chunks = []
+                            for t in range(full_tiles):
+                                chunk = ai[t * kN:(t + 1) * kN]
+                                y_chunk = call_cs_python_matmul(kernel_dir, chunk, bi)
+                                row_chunks.append(y_chunk)
+                            if tail > 0:
+                                pad = np.zeros((kN - tail, kK), dtype=np.float32)
+                                padded_a = np.concatenate([ai[full_tiles * kN:], pad], axis=0)
+                                y_pad = call_cs_python_matmul(kernel_dir, padded_a, bi)
+                                row_chunks.append(y_pad[:tail])
+                            out_list.append(np.concatenate(row_chunks, axis=0))
+                        y_stack = np.stack(out_list, axis=0)
+                        y = y_stack.reshape(*a.shape[:-1], kM)
+                    activations[out_name] = y
+                    print(f"  MatMul/on-PE n{kN}k{kK}m{kM}: a={a.shape} b={b.shape} -> {y.shape}  per-PE max_cyc={tsc_max}")
+            else:
+                y = np.matmul(a, b).astype(np.float32, copy=False)
+                activations[out_name] = y
+                print(f"  MatMul: {ins} -> {out_name} shape={y.shape}")
+
+        elif op in ("Div", "Mul", "Add") and (step.get("layer_dir") or len(ins) == 2):
+            a = _read(ins[0])
+            if step.get("layer_dir"):
+                c = _load_weights_cached(BUILD_DIR / step["layer_dir"])["const"]
+                if   op == "Div": y = a / c
+                elif op == "Mul": y = a * c
+                else:             y = a + c
+            else:
+                b = _read(ins[1])
+                if   op == "Div": y = a / b
+                elif op == "Mul": y = a * b
+                else:             y = a + b
+            # Don't force float32 — int64 shape arithmetic stays int64.
+            activations[out_name] = y
+            print(f"  {op}: {ins} -> {out_name} shape={y.shape} dtype={y.dtype}")
+
+        elif op == "Reshape":
+            x = _read(ins[0])
+            target = step.get("target_shape") or []
+            if not target and len(ins) >= 2:
+                # Runtime target shape — read int64 vector from activations.
+                target = [int(v) for v in np.asarray(_read(ins[1])).reshape(-1)]
+            # Honor ONNX Reshape's allowzero=0 default: a 0 in target means
+            # "copy the corresponding input dim." numpy.reshape doesn't do
+            # this on its own. Replace before any other rewrites.
+            if target:
+                target = [int(x.shape[i]) if int(t) == 0 and i < x.ndim else int(t)
+                          for i, t in enumerate(target)]
+            # v1.22 batch-aware fix: HuggingFace ONNX exports often bake the
+            # batch dim as 1 at the leading position of Reshape targets. At
+            # runtime with B>1, the leading 1 forces B back to 1 and the -1
+            # absorbs the batch elements into a sibling axis, producing the
+            # wrong shape (e.g. [4,16,768] reshaped via [1,-1,12,64] yields
+            # [1,64,12,64] — batch absorbed into seq). If the input is
+            # batched (x.shape[0]>1) and the target's leading dim is exactly
+            # 1, rewrite to the runtime batch.
+            if target and len(target) > 0 and int(target[0]) == 1 and x.ndim >= 1 and x.shape[0] > 1:
+                target = [int(x.shape[0])] + list(target[1:])
+            y = x.reshape(target) if target else x.reshape(-1)
+            activations[out_name] = y
+            print(f"  Reshape{target}: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Gather":
+            axis = step.get("axis", 0)
+            mode = step.get("mode", "runtime")
+            on_pe_gather = (mode == "data_const"
+                            and bool(step.get("on_pe", False))
+                            and not host_only)
+            if on_pe_gather:
+                # v1.65 Day 13: route the embedding lookup through the
+                # persistent pool. The kernel is pinned at compile time
+                # to (V, D, N); chunk the indices into N-sized tiles
+                # when seq_len > N, and pad the final tile.
+                indices_in = _read(ins[0])
+                kV = int(step["V"]); kD = int(step["D"]); kN = int(step["kernel_N"])
+                idx_flat = np.asarray(indices_in, dtype=np.int64).ravel()
+                T = idx_flat.size
+                if int(idx_flat.max(initial=0)) >= kV or int(idx_flat.min(initial=0)) < 0:
+                    # Out-of-range indices — fall back to host (kernel has
+                    # no bounds check, would read garbage).
+                    print(f"  Gather[on-PE]: indices out of [0, {kV}); falling back to host")
+                    on_pe_gather = False
+            if on_pe_gather:
+                layer_dir = BUILD_DIR / step["layer_dir"]
+                Y_chunks = []
+                for r0 in range(0, T, kN):
+                    chunk = idx_flat[r0:r0 + kN].astype(np.uint32)
+                    if chunk.size < kN:
+                        padded = np.zeros(kN, dtype=np.uint32)
+                        padded[:chunk.size] = chunk
+                        yb = call_kernel_session(layer_dir, padded)
+                        Y_chunks.append(yb[:chunk.size])
+                    else:
+                        Y_chunks.append(call_kernel_session(layer_dir, chunk))
+                Y = np.concatenate(Y_chunks, axis=0)
+                # Restore leading shape from indices_in
+                trailing = (kD,)
+                y = Y.reshape(*indices_in.shape, kD).astype(np.float32, copy=False)
+            elif mode == "runtime":
+                # Both data and indices are runtime activations (shape compute).
+                data = _read(ins[0])
+                indices = _read(ins[1])
+                y = np.take(data, indices.astype(np.int64), axis=axis)
+            else:
+                npz = _load_weights_cached(BUILD_DIR / step["layer_dir"])
+                if mode == "indices_const":
+                    data = _read(ins[0])
+                    indices = npz["indices"]
+                    y = np.take(data, indices.astype(np.int64), axis=axis)
+                else:  # data_const (embedding lookup), host fallback
+                    indices = _read(ins[0])
+                    data = npz["data"]
+                    y = np.take(data, indices.astype(np.int64), axis=axis)
+            # Don't force float32 — int64 shape Gather stays int64.
+            activations[out_name] = y
+            tag = "/on-PE" if on_pe_gather else ""
+            print(f"  Gather[axis={axis} mode={mode}{tag}]: {ins} -> {out_name} shape={y.shape} dtype={y.dtype}")
+
+        elif op == "Where":
+            keys = step.get("const_keys") or []
+            consts = _load_weights_cached(BUILD_DIR / step["layer_dir"]) if keys else {}
+            it = iter(ins)
+            cond = consts["cond"] if "cond" in consts else _read(next(it))
+            xv   = consts["x"]    if "x"    in consts else _read(next(it))
+            yv   = consts["y"]    if "y"    in consts else _read(next(it))
+            y = np.where(cond.astype(bool), xv, yv).astype(np.float32, copy=False)
+            activations[out_name] = y
+            print(f"  Where: -> {out_name} shape={y.shape}")
+
+        elif op == "ScatterND":
+            keys = step.get("const_keys") or []
+            consts = _load_weights_cached(BUILD_DIR / step["layer_dir"]) if keys else {}
+            it = iter(ins)
+            data    = consts["data"]    if "data"    in consts else _read(next(it))
+            indices = consts["indices"] if "indices" in consts else _read(next(it))
+            updates = consts["updates"] if "updates" in consts else _read(next(it))
+            indices = np.asarray(indices, dtype=np.int64)
+            out = np.array(data, copy=True)
+            # ScatterND default reduction=None: replace.
+            # indices.shape == update_shape + (q,) where q is index depth.
+            q = int(indices.shape[-1])
+            update_shape = indices.shape[:-1]
+            for ix in np.ndindex(*update_shape):
+                target_idx = tuple(int(v) for v in indices[ix])
+                out[target_idx] = updates[ix]
+            activations[out_name] = out
+            print(f"  ScatterND: -> {out_name} shape={out.shape}")
+
+        elif op == "Greater":
+            keys = step.get("const_keys") or []
+            consts = _load_weights_cached(BUILD_DIR / step["layer_dir"]) if keys else {}
+            it = iter(ins)
+            a = consts["a"] if "a" in consts else _read(next(it))
+            b = consts["b"] if "b" in consts else _read(next(it))
+            y = np.greater(a, b)
+            activations[out_name] = y
+            print(f"  Greater: -> {out_name} shape={y.shape}")
+
+        elif op == "Trilu":
+            x = _read(ins[0])
+            upper = bool(step.get("upper", 1))
+            k = 0
+            keys = step.get("const_keys") or []
+            if "k" in keys:
+                consts = _load_weights_cached(BUILD_DIR / step["layer_dir"])
+                k = int(np.asarray(consts["k"]).reshape(-1)[0])
+            elif len(ins) >= 2:
+                k = int(np.asarray(_read(ins[1])).reshape(-1)[0])
+            # Trilu operates on the last 2 dims; numpy's triu/tril do this.
+            y = np.triu(x, k=k) if upper else np.tril(x, k=k)
+            activations[out_name] = y
+            print(f"  Trilu[upper={int(upper)}, k={k}]: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "OrtFallback":
+            # v1.29 graceful degradation: this op had no native handler
+            # at parse time. Run it through onnxruntime as a tiny
+            # single-op subgraph. Cached per layer_dir so we only pay
+            # the InferenceSession setup once.
+            import onnxruntime as _ort
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            sess = _ort_session_cache.get(str(layer_dir))
+            if sess is None:
+                sess = _ort.InferenceSession(str(layer_dir / "model.onnx"),
+                                             providers=["CPUExecutionProvider"])
+                _ort_session_cache[str(layer_dir)] = sess
+            input_names = [i.name for i in sess.get_inputs()]
+            feed = {n: np.ascontiguousarray(_read(n)) for n in input_names}
+            outs = sess.run(None, feed)
+            out_names_list = step.get("outputs") or [out_name]
+            for n, v in zip(out_names_list, outs):
+                activations[n] = v
+            print(f"  OrtFallback[{step.get('op_type')}]: {input_names} -> "
+                  f"{out_names_list} shape={[v.shape for v in outs]}")
+
+        elif op == "Expand":
+            x = _read(ins[0])
+            target = step.get("target_shape")
+            if target is None and len(ins) >= 2:
+                target = [int(v) for v in np.asarray(_read(ins[1])).reshape(-1)]
+            if target is None:
+                activations[out_name] = x
+            else:
+                # ONNX Expand is BIDIRECTIONAL broadcast (target dim 1
+                # leaves input's larger dim intact), unlike np.broadcast_to
+                # which strictly expands x into target. Compute the
+                # combined broadcast shape.
+                tt = tuple(int(v) for v in target)
+                bs = np.broadcast_shapes(x.shape, tt)
+                activations[out_name] = np.broadcast_to(x, bs).copy()
+            print(f"  Expand{target}: {ins[0]} -> {out_name} shape={activations[out_name].shape}")
+
+        elif op == "Slice":
+            x = _read(ins[0])
+            runtime_slots = step.get("runtime_slots") or [False, False, False, False]
+            slot_vals = [step["starts"], step["ends"], step["axes"], step["steps"]]
+            extra_idx = 1
+            for slot_i in range(4):
+                if runtime_slots[slot_i]:
+                    slot_vals[slot_i] = [int(v) for v in np.asarray(_read(ins[extra_idx])).reshape(-1)]
+                    extra_idx += 1
+            starts, ends, axes, steps_ = slot_vals
+            if not axes:
+                axes = list(range(len(starts)))
+            if not steps_:
+                steps_ = [1] * len(starts)
+            slc = [slice(None)] * x.ndim
+            for s, e, a, st in zip(starts, ends, axes, steps_):
+                a = a if a >= 0 else x.ndim + a
+                slc[a] = slice(s, e if e < 9223372036854775807 else None, st)
+            y = x[tuple(slc)]
+            activations[out_name] = y
+            print(f"  Slice: {ins[0]} starts={starts} ends={ends} axes={axes} -> {out_name} shape={y.shape}")
+
+        elif op == "Equal":
+            a = _read(ins[0])
+            if step.get("layer_dir"):
+                b = _load_weights_cached(BUILD_DIR / step["layer_dir"])["const"]
+            else:
+                b = _read(ins[1])
+            y = (a == b)
+            activations[out_name] = y
+            print(f"  Equal: -> {out_name} shape={y.shape}")
+
+        elif op == "Unsqueeze":
+            x = _read(ins[0])
+            for ax in sorted(step["axes"]):
+                if ax < 0: ax = x.ndim + 1 + ax
+                x = np.expand_dims(x, ax)
+            activations[out_name] = x
+            print(f"  Unsqueeze{step['axes']}: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Erf":
+            x = _read(ins[0])
+            on_pe_erf = bool(step.get("on_pe", False)) and not host_only
+            if on_pe_erf:
+                kN = int(step["kernel_N"]); kD = int(step["kernel_D"])
+                kernel_dir = BUILD_DIR / step["layer_dir"]
+                tile = kN * kD
+                flat = x.reshape(-1).astype(np.float32, copy=False)
+                total = int(flat.size)
+                full_tiles = total // tile
+                tail = total - full_tiles * tile
+                out_chunks: list[np.ndarray] = []
+                tsc_max = 0
+                # v1.41 attempted to flip this back to call_kernel_session
+                # under v1.38 parallel prewarm. Failed: even with prewarm
+                # putting all simfabs in stable parallel state, mixed-kind
+                # concurrent simfabs (Gemm+Erf+Softmax) crashed inference
+                # 1 with 'received 0 bytes / kernel stall'. So the sim has
+                # a hard >2-mixed-kind limit; prewarm only fixes lazy-spawn
+                # ordering. Driver adapter stays put for silicon-time use.
+                for t in range(full_tiles):
+                    chunk = flat[t * tile:(t + 1) * tile].reshape(kN, kD)
+                    y_chunk = call_cs_python_layer(kernel_dir, chunk)
+                    out_chunks.append(y_chunk.reshape(-1))
+                    tsc_path = kernel_dir / "_tmp_out.tsc.npz"
+                    if tsc_path.exists():
+                        try:
+                            elapsed = np.load(tsc_path)["elapsed"]
+                            tsc_max = max(tsc_max, int(elapsed.max()))
+                        except Exception:
+                            pass
+                if tail > 0:
+                    if _scipy_erf is None:
+                        raise RuntimeError("scipy required for Erf tail; pip install scipy")
+                    out_chunks.append(_scipy_erf(flat[full_tiles * tile:]).astype(np.float32, copy=False))
+                y = np.concatenate(out_chunks).reshape(x.shape)
+                activations[out_name] = y
+                tag = f"/on-PE n{kN}d{kD} tiles={full_tiles}+{1 if tail else 0}tail"
+                print(f"  Erf{tag}: {ins[0]} -> {out_name} shape={y.shape}  per-PE max_cyc={tsc_max}")
+            else:
+                if _scipy_erf is None:
+                    raise RuntimeError("scipy required for Erf; pip install scipy")
+                activations[out_name] = _scipy_erf(x).astype(np.float32, copy=False)
+                print(f"  Erf: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Sqrt":
+            x = _read(ins[0])
+            activations[out_name] = np.sqrt(x).astype(np.float32, copy=False)
+            print(f"  Sqrt: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "RmsNorm":
+            x = _read(ins[0])
+            layer_dir = BUILD_DIR / step["layer_dir"]
+            npz = _load_weights_cached(layer_dir)
+            gamma_f32 = npz["gamma"].astype(np.float32, copy=False)
+            eps = float(step.get("epsilon", 1e-6))
+            on_pe = step.get("on_pe", False) and not host_only
+            buckets = step.get("kernel_buckets") or (
+                [step["kernel_N"]] if step.get("kernel_N") is not None else []
+            )
+            if x.ndim >= 2:
+                seq_len_at_runtime = int(x.shape[-2])
+            else:
+                seq_len_at_runtime = 1
+            chosen_N = None
+            for N in buckets:
+                if N == seq_len_at_runtime:
+                    chosen_N = N
+                    break
+            if on_pe and chosen_N is None:
+                avail = ",".join(str(N) for N in buckets)
+                print(f"  RmsNorm fallback to host: no exact bucket for seq={seq_len_at_runtime} (have [{avail}])")
+                on_pe = False
+            if on_pe:
+                # v1.51: on-PE f16 RMSNorm. The bucket's run_layer.py is
+                # the _RMSNORM_RUN_LAYER template (f16 packing + u32-paired
+                # transfer) and the kernel is rmsnorm_f16.csl.
+                orig_shape = x.shape
+                D = int(gamma_f32.shape[-1])
+                x_flat = x.reshape(-1, D).astype(np.float32, copy=False)
+                bucket_dir = layer_dir / f"n{chosen_N}"
+                if not bucket_dir.exists():
+                    bucket_dir = layer_dir
+                if x_flat.shape[0] != chosen_N:
+                    out_chunks = []
+                    for b_off in range(0, x_flat.shape[0], chosen_N):
+                        chunk = x_flat[b_off:b_off + chosen_N]
+                        if chunk.shape[0] != chosen_N:
+                            # Ragged tail — fall through to host f16 numpy.
+                            x_sq = (chunk * chunk).astype(np.float32, copy=False)
+                            mean_sq = x_sq.mean(axis=-1, keepdims=True)
+                            inv_rms = (1.0 / np.sqrt(mean_sq + eps)).astype(np.float32, copy=False)
+                            out_chunks.append((chunk * inv_rms * gamma_f32).astype(np.float32, copy=False))
+                        else:
+                            out_chunks.append(call_cs_python_layer(bucket_dir, chunk))
+                    y_flat = np.concatenate(out_chunks, axis=0)
+                else:
+                    y_flat = call_cs_python_layer(bucket_dir, x_flat)
+                y = y_flat.reshape(orig_shape).astype(np.float32, copy=False)
+                tag = f"/on-PE n{chosen_N}/fp16"
+            else:
+                # Host fallback. Under step.dtype=="fp16" perform the
+                # computation in f16 to keep parity with the f16 kernel
+                # the build would have run (argmax-stable).
+                if step.get("dtype", "fp32") == "fp16":
+                    x16 = x.astype(np.float16)
+                    g16 = gamma_f32.astype(np.float16)
+                    x_sq = (x16 * x16).astype(np.float32, copy=False)
+                    mean_sq = x_sq.mean(axis=-1, keepdims=True)
+                    inv_rms = (1.0 / np.sqrt(mean_sq + eps)).astype(np.float16, copy=False)
+                    y = (x16 * inv_rms * g16).astype(np.float32, copy=False)
+                else:
+                    x_sq = (x * x).astype(np.float32, copy=False)
+                    mean_sq = x_sq.mean(axis=-1, keepdims=True)
+                    inv_rms = (1.0 / np.sqrt(mean_sq + eps)).astype(np.float32, copy=False)
+                    y = (x * inv_rms * gamma_f32).astype(np.float32, copy=False)
+                tag = "/host"
+            activations[out_name] = y
+            print(f"  RmsNorm{tag}: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Sigmoid":
+            x = _read(ins[0])
+            # Numerically stable sigmoid: split into two halves to
+            # avoid exp() overflow on large negative magnitudes.
+            y = np.empty_like(x, dtype=np.float32)
+            pos = x >= 0
+            y[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+            ex = np.exp(x[~pos])
+            y[~pos] = ex / (1.0 + ex)
+            activations[out_name] = y
+            print(f"  Sigmoid: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Neg":
+            x = _read(ins[0])
+            activations[out_name] = (-x).astype(np.float32, copy=False)
+            print(f"  Neg: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Cos":
+            x = _read(ins[0])
+            activations[out_name] = np.cos(x).astype(np.float32, copy=False)
+            print(f"  Cos: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Sin":
+            x = _read(ins[0])
+            activations[out_name] = np.sin(x).astype(np.float32, copy=False)
+            print(f"  Sin: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Pow":
+            x = _read(ins[0])
+            e = step.get("exponent", 2.0)
+            activations[out_name] = np.power(x, e).astype(np.float32, copy=False)
+            print(f"  Pow[{e}]: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "ReduceMean":
+            x = _read(ins[0])
+            axes = step.get("axes") or None
+            keepdims = bool(step.get("keepdims", True))
+            y = x.mean(axis=tuple(axes) if axes else None, keepdims=keepdims).astype(np.float32, copy=False)
+            activations[out_name] = y
+            print(f"  ReduceMean{axes}: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "Sub":
+            a = _read(ins[0]) if not step.get("const_on_lhs") else None
+            const_dir = step.get("layer_dir")
+            if const_dir:
+                c = _load_weights_cached(BUILD_DIR / const_dir)["const"]
+                if step.get("const_on_lhs"):
+                    b = _read(ins[0])
+                    y = c - b
+                else:
+                    y = a - c
+            else:
+                b = _read(ins[1])
+                y = a - b
+            # Don't force float32 — preserve int64 for shape compute.
+            activations[out_name] = y
+            print(f"  Sub: {ins} -> {out_name} shape={y.shape} dtype={y.dtype}")
+
+        elif op == "Tanh":
+            x = _read(ins[0])
+            activations[out_name] = np.tanh(x).astype(np.float32, copy=False)
+            print(f"  Tanh: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Shape":
+            x = _read(ins[0])
+            y = np.array(x.shape, dtype=np.int64)
+            activations[out_name] = y
+            print(f"  Shape: {ins[0]} -> {out_name} = {y.tolist()}")
+
+        elif op == "Range":
+            start = int(np.asarray(_read(ins[0])).item())
+            limit = int(np.asarray(_read(ins[1])).item())
+            delta = int(np.asarray(_read(ins[2])).item())
+            y = np.arange(start, limit, delta, dtype=np.int64)
+            activations[out_name] = y
+            print(f"  Range[{start},{limit},{delta}] -> {out_name} shape={y.shape}")
+
+        elif op == "ConstantOfShape":
+            shape_vec = np.asarray(_read(ins[0])).reshape(-1).tolist()
+            fill_value = step.get("fill_value", 0.0)
+            np_dtype = {1: np.float32, 6: np.int32, 7: np.int64,
+                        9: np.bool_, 10: np.float16, 11: np.float64}.get(step.get("fill_dtype", 1), np.float32)
+            y = np.full(tuple(int(s) for s in shape_vec), fill_value, dtype=np_dtype)
+            activations[out_name] = y
+            print(f"  ConstantOfShape{shape_vec} fill={fill_value} -> {out_name} shape={y.shape}")
+
+        elif op == "Cast":
+            x = _read(ins[0])
+            to = step.get("to", 1)
+            np_dtype = {1: np.float32, 6: np.int32, 7: np.int64,
+                        9: np.bool_, 10: np.float16, 11: np.float64}.get(to, np.float32)
+            activations[out_name] = x.astype(np_dtype)
+            print(f"  Cast(to={to}): {ins[0]} -> {out_name} shape={x.shape} dtype={np_dtype}")
+
+        elif op == "Squeeze":
+            x = _read(ins[0])
+            axes = step.get("axes") or []
+            if axes:
+                for ax in sorted(axes, reverse=True):
+                    if ax < 0: ax = x.ndim + ax
+                    x = np.squeeze(x, axis=ax)
+            else:
+                x = np.squeeze(x)
+            activations[out_name] = x
+            print(f"  Squeeze{axes}: {ins[0]} -> {out_name} shape={x.shape}")
+
+        elif op == "Split":
+            x = _read(ins[0])
+            axis = step.get("axis", 0)
+            sizes = step.get("split_sizes") or []
+            outputs = step.get("outputs") or [out_name]
+            if sizes:
+                # np.split takes cumulative indices, not sizes
+                cum = list(np.cumsum(sizes)[:-1])
+                parts = np.split(x, cum, axis=axis)
+            else:
+                parts = np.split(x, len(outputs), axis=axis)
+            for n, p in zip(outputs, parts):
+                activations[n] = p
+            print(f"  Split[axis={axis}]: {ins[0]} -> {outputs} shape={[p.shape for p in parts]}")
+
+        elif op == "Flatten":
+            x = _read(ins[0])
+            y = x.reshape(-1)
+            activations[out_name] = y
+            print(f"  Flatten: {ins[0]} -> {out_name} shape={y.shape}")
+
+        elif op == "ResidualAdd":
+            a = _read(ins[0])
+            b = _read(ins[1])
+            # Broadcast-add (ResNet residuals, GPT mask, or shape arithmetic).
+            # Don't force float32 — preserves int64 for shape vectors.
+            y = a + b
+            activations[out_name] = y
+            print(f"  ResidualAdd: {ins[0]} {a.shape} + {ins[1]} {b.shape} -> {out_name} shape={y.shape} dtype={y.dtype}")
+
+        else:
+            raise NotImplementedError(f"unknown op {op!r}")
+
+
+def serve(host_only: bool = False, prewarm: bool = True) -> int:
+    """Long-lived inference server. Reads JSONL on stdin: each line is
+    {"input": "x.npy", "output": "y.npy"}. Runs one inference per line,
+    writes {"ok": true, "elapsed_us": float} to stdout. Exit on EOF or
+    {"action": "exit"}.
+
+    Persistent cs_python sessions stay warm across all inferences in a
+    single serve() call — the whole point of v1.36.
+
+    v1.38: when not host_only, parallel-prewarm all kernel sessions
+    BEFORE the first inference so apptainer mounts overlap. Cuts
+    cold-inference wall from N×mount to ~1×mount.
+    """
+    import time as _t
+    if prewarm and not host_only:
+        manifest = json.loads((BUILD_DIR / "manifest.json").read_text())
+        prewarm_kernel_sessions(manifest)
+    sys.stdout.write(json.dumps({"ok": True, "ready": True, "pid": os.getpid()}) + "\\n"); sys.stdout.flush()
+    n = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"ok": False, "error": f"bad json: {e}"}) + "\\n"); sys.stdout.flush()
+            continue
+        if req.get("action") == "exit":
+            sys.stdout.write(json.dumps({"ok": True, "exited": True, "served": n}) + "\\n"); sys.stdout.flush()
+            return 0
+        try:
+            t0 = _t.perf_counter_ns()
+            run(Path(req["input"]), Path(req["output"]), host_only=host_only)
+            dt_us = (_t.perf_counter_ns() - t0) / 1000.0
+            n += 1
+            sys.stdout.write(json.dumps({"ok": True, "elapsed_us": dt_us, "n": n}) + "\\n"); sys.stdout.flush()
+        except Exception as e:
+            sys.stdout.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}) + "\\n"); sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", type=Path, required=False, default=None)
+    p.add_argument("--output", type=Path, required=False, default=None)
+    p.add_argument("--host-only", action="store_true",
+                   help="Skip cs_python; do Conv/Gemm in numpy. Verifies parser/IR fidelity vs ORT without needing the SDK simulator.")
+    p.add_argument("--serve", action="store_true",
+                   help="(v1.36) long-lived inference server mode. Reads JSONL "
+                        "{'input': 'x.npy', 'output': 'y.npy'} per line on stdin, "
+                        "runs one inference per line. Persistent cs_python sessions "
+                        "amortize apptainer mount cost across inferences.")
+    p.add_argument("--no-prewarm", action="store_true",
+                   help="(v1.38) skip parallel pre-spawn of kernel sessions at "
+                        "startup. Default is to pre-warm in --serve mode (one "
+                        "thread per Gemm/Conv layer_dir, apptainer mounts run "
+                        "concurrently). Disable if simulator is fragile under "
+                        "many concurrent Simfabric instances on your machine.")
+    args = p.parse_args()
+    if args.serve:
+        sys.exit(serve(host_only=args.host_only, prewarm=not args.no_prewarm))
+    if args.input is None or args.output is None:
+        p.error("--input and --output required (or use --serve)")
+    run(args.input, args.output, host_only=args.host_only)
+'''
+    (build / "run.py").write_text(script, encoding="utf-8")
+    # v1.21 Cut 1.5: ship the persistent LN session driver alongside
+    # run.py. The orchestrator lazy-spawns it via subprocess.Popen on
+    # the first on-PE LN call. Always emitted (cheap, harmless if no
+    # LN steps exist in the manifest).
+    (build / "ln_session_driver.py").write_text(_LN_SESSION_DRIVER, encoding="utf-8")
+    # v1.36: ship the generic kernel session driver alongside run.py.
+    # Used by the orchestrator's persistent-session pool (one driver
+    # process per Gemm/Conv layer_dir). Lazy-spawned, atexit-cleaned.
+    (build / "kernel_session_driver.py").write_text(_KERNEL_SESSION_DRIVER, encoding="utf-8")
+
+
+def _emit_manifest(build: Path, model: ParsedModel, input_shape: tuple[int, ...],
+                   onnx_input_name: str, onnx_input_names: list[str] | None = None,
+                   layernorm_on_pe: bool = False,
+                   layernorm_seq_len: "int | list[int] | None" = None,
+                   erf_on_pe: bool = False,
+                   erf_shape: "tuple[int, int] | None" = None,
+                   gelu_on_pe: bool = False,
+                   gelu_shape: "tuple[int, int] | None" = None,
+                   softmax_on_pe: bool = False,
+                   softmax_shape: "tuple[int, int] | None" = None,
+                   matmul_on_pe: bool = False,
+                   matmul_shape: "tuple[int, int, int] | None" = None,
+                   summa_on_pe: bool = False,
+                   summa_shape: "tuple[int, int, int, int] | None" = None,
+                   summa_rect_on_pe: bool = False,
+                   summa_rect_shape: "tuple[int, int, int, int, int] | None" = None,
+                   fused_attention_on_pe: bool = False,
+                   fused_attn_shape: "tuple[int, int, int, int] | None" = None,
+                   ln_add_on_pe: bool = False,
+                   gather_on_pe: bool = False,
+                   gather_shape: "tuple[int, int, int] | None" = None,
+                   fused_mlp_2d_on_pe: bool = False,
+                   fused_mlp_2d_batch: int = 16,
+                   gemm_batch: int = 1,
+                   batch_parallel: int = 0,
+                   dtype: str = "fp32",
+                   **_kwargs) -> None:
+    erf_kernel_dir_rel: str | None = None
+    if erf_on_pe and erf_shape is not None:
+        eN, eD = int(erf_shape[0]), int(erf_shape[1])
+        erf_kernel_dir = build / f"_erf_n{eN}d{eD}"
+        erf_kernel_dir.mkdir(parents=True, exist_ok=True)
+        _emit_erf_kernel(erf_kernel_dir, eN, eD, dtype=dtype)
+        erf_kernel_dir_rel = f"_erf_n{eN}d{eD}"
+
+    gelu_kernel_dir_rel: str | None = None
+    if gelu_on_pe and gelu_shape is not None:
+        gN, gD = int(gelu_shape[0]), int(gelu_shape[1])
+        gelu_kernel_dir = build / f"_gelu_n{gN}d{gD}"
+        gelu_kernel_dir.mkdir(parents=True, exist_ok=True)
+        _emit_gelu_kernel(gelu_kernel_dir, gN, gD, dtype="fp16")
+        gelu_kernel_dir_rel = f"_gelu_n{gN}d{gD}"
+
+    softmax_kernel_dir_rel: str | None = None
+    if softmax_on_pe and softmax_shape is not None:
+        sN, sD = int(softmax_shape[0]), int(softmax_shape[1])
+        softmax_kernel_dir = build / f"_softmax_n{sN}d{sD}"
+        softmax_kernel_dir.mkdir(parents=True, exist_ok=True)
+        _emit_softmax_kernel(softmax_kernel_dir, sN, sD, dtype=dtype)
+        softmax_kernel_dir_rel = f"_softmax_n{sN}d{sD}"
+
+    matmul_kernel_dir_rel: str | None = None
+    if matmul_on_pe and matmul_shape is not None:
+        mN, mK, mM = int(matmul_shape[0]), int(matmul_shape[1]), int(matmul_shape[2])
+        matmul_kernel_dir = build / f"_matmul_n{mN}k{mK}m{mM}"
+        matmul_kernel_dir.mkdir(parents=True, exist_ok=True)
+        _emit_matmul_kernel(matmul_kernel_dir, mN, mK, mM, dtype=dtype)
+        matmul_kernel_dir_rel = f"_matmul_n{mN}k{mK}m{mM}"
+
+    # v1.60 SUMMA: shared kernel dir per (P, Mt, Kt, Nt). Each MatMul step
+    # whose [M, K] @ [K, N] dimensions match (Mt*P, Kt*P, Nt*P) gets
+    # routed here.
+    summa_kernel_dir_rel: str | None = None
+    summa_match_shape = None  # (M, K, N) tuple for runtime dispatch check
+    if summa_on_pe and summa_shape is not None:
+        sP, sMt, sKt, sNt = (int(summa_shape[0]), int(summa_shape[1]),
+                             int(summa_shape[2]), int(summa_shape[3]))
+        summa_kernel_dir = build / f"_summa_p{sP}_mt{sMt}_kt{sKt}_nt{sNt}"
+        summa_kernel_dir.mkdir(parents=True, exist_ok=True)
+        _emit_summa_gemm_kernel(summa_kernel_dir, sP, sMt, sKt, sNt, dtype=dtype)
+        summa_kernel_dir_rel = summa_kernel_dir.name
+        summa_match_shape = (sMt * sP, sKt * sP, sNt * sP)
+
+    # v1.62 SUMMA-rect (Option A): non-square grid; K shards along
+    # P_col. Same MatMul-shape match contract as square SUMMA, but
+    # the match shape is (Mt*P_row, K_full, Nt*P_col) where K_full
+    # = Kt*P_col.
+    summa_rect_kernel_dir_rel: str | None = None
+    summa_rect_match_shape = None
+    if summa_rect_on_pe and summa_rect_shape is not None:
+        rPr, rPc, rMt, rKt, rNt = (int(summa_rect_shape[0]), int(summa_rect_shape[1]),
+                                    int(summa_rect_shape[2]), int(summa_rect_shape[3]),
+                                    int(summa_rect_shape[4]))
+        summa_rect_dir = build / f"_summa_rect_pr{rPr}_pc{rPc}_mt{rMt}_kt{rKt}_nt{rNt}"
+        summa_rect_dir.mkdir(parents=True, exist_ok=True)
+        _emit_summa_rect_kernel(summa_rect_dir, rPr, rPc, rMt, rKt, rNt, dtype=dtype)
+        summa_rect_kernel_dir_rel = summa_rect_dir.name
+        summa_rect_match_shape = (rMt * rPr, rKt * rPc, rNt * rPc)
+
+    fused_attn_kernel_dir_rel: str | None = None
+    if fused_attention_on_pe and fused_attn_shape is not None:
+        fN_q, fN_k, fd_k, fd_v = (int(fused_attn_shape[0]), int(fused_attn_shape[1]),
+                                  int(fused_attn_shape[2]), int(fused_attn_shape[3]))
+        fa_kernel_dir = build / f"_fused_attn_nq{fN_q}_nk{fN_k}_dk{fd_k}_dv{fd_v}"
+        fa_kernel_dir.mkdir(parents=True, exist_ok=True)
+        _emit_fused_attn_kernel(fa_kernel_dir, fN_q, fN_k, fd_k, fd_v, dtype=dtype)
+        fused_attn_kernel_dir_rel = fa_kernel_dir.name
+    steps: list[dict] = []
+    conv_idx = 0
+    dwconv_idx = 0
+    gemm_idx = 0
+    layer_norm_idx = [0]
+    rmsnorm_idx = [0]
+    binary_idx = [0]
+    gather_idx = [0]
+    where_idx = [0]
+    scatternd_idx = [0]
+    greater_idx = [0]
+    trilu_idx = [0]
+    ort_fallback_idx = [0]
+    fused_mlp_idx = [0]
+    ln_add_layer_idx = [0]
+    equal_idx = [0]
+    sub_idx = [0]
+    for layer in model.layers:
+        common = {"name": layer.name, "inputs": list(layer.inputs), "output": layer.output}
+        if isinstance(layer, ConvLayer):
+            if layer.group > 1:
+                # Read the dwconv meta (already written by _emit_dwconv_layer)
+                # to get the on_pe flag — captures whether the build was
+                # emitted with --depthwise-on-pe.
+                dw_meta = json.loads(
+                    (build / f"dwconv_{dwconv_idx}" / "meta.json").read_text()
+                )
+                steps.append({**common,
+                    "op": "DepthwiseConv", "layer_dir": f"dwconv_{dwconv_idx}",
+                    "channels": layer.in_channels,
+                    "kernel_h": layer.kernel_h, "kernel_w": layer.kernel_w,
+                    "stride_h": layer.stride_h, "stride_w": layer.stride_w,
+                    "pad_h": layer.pad_h, "pad_w": layer.pad_w,
+                    "on_pe": bool(dw_meta.get("on_pe", False)),
+                })
+                dwconv_idx += 1
+            else:
+                conv_step = {**common,
+                    "op": "Conv", "layer_dir": f"conv_{conv_idx}",
+                    "in_channels": layer.in_channels, "out_channels": layer.out_channels,
+                    "kernel_h": layer.kernel_h, "kernel_w": layer.kernel_w,
+                    "stride_h": layer.stride_h, "stride_w": layer.stride_w,
+                    "pad_h": layer.pad_h, "pad_w": layer.pad_w,
+                }
+                # v1.45: fused activation
+                if getattr(layer, "fused_relu", False):
+                    conv_step["fused_relu"] = True
+                if getattr(layer, "fused_clip_max", None) is not None:
+                    conv_step["fused_clip_max"] = float(layer.fused_clip_max)
+                steps.append(conv_step)
+                conv_idx += 1
+        elif isinstance(layer, GemmLayer):
+            # v1.65 Day 18 follow-up: surface on_pe + kernel_kind in the
+            # manifest. emit_cnn already writes a per-Gemm build dir
+            # (`gemm_N/`) for EVERY Gemm and the orchestrator routes
+            # unconditionally through call_kernel_session when not
+            # host_only — so Gemm has been running on-PE all along;
+            # the manifest just didn't say so. Tagging the entry lets
+            # reviewers + auto-pick diagnostics reflect reality.
+            #
+            # kernel_kind reflects the routed variant when a special
+            # path was emitted (rect-SUMMA / batched-parallel / batched).
+            # The fp32 single-row path stays untagged for backwards
+            # compatibility with downstream test fixtures that don't
+            # check fp32 Gemm on_pe.
+            gemm_entry = {**common,
+                "op": "Gemm", "layer_dir": f"gemm_{gemm_idx}",
+                "in_dim": layer.in_dim, "out_dim": layer.out_dim,
+                "dtype": dtype,
+            }
+            if dtype == "fp16":
+                gemm_entry["on_pe"] = True
+                if summa_rect_on_pe and summa_rect_shape is not None:
+                    rPr, rPc, rMt, rKt, _ = (int(s) for s in summa_rect_shape)
+                    M_summa = rMt * rPr
+                    K_summa = rKt * rPc
+                    if layer.out_dim <= M_summa and layer.in_dim <= K_summa:
+                        gemm_entry["kernel_kind"] = "summa_rect_gemm"
+                if "kernel_kind" not in gemm_entry:
+                    if batch_parallel:
+                        gemm_entry["kernel_kind"] = "gemm_batched_parallel"
+                    elif gemm_batch and int(gemm_batch) > 1:
+                        gemm_entry["kernel_kind"] = "gemm_batched_fp16"
+                    else:
+                        gemm_entry["kernel_kind"] = "gemm_fp16"
+            steps.append(gemm_entry)
+            gemm_idx += 1
+        elif isinstance(layer, ReluLayer):
+            steps.append({**common, "op": "Relu"})
+        elif isinstance(layer, FlattenLayer):
+            steps.append({**common, "op": "Flatten"})
+        elif isinstance(layer, MaxPoolLayer):
+            steps.append({**common, "op": "MaxPool",
+                "kernel_h": layer.kernel_h, "kernel_w": layer.kernel_w,
+                "stride_h": layer.stride_h, "stride_w": layer.stride_w,
+                "pad_h": layer.pad_h,       "pad_w": layer.pad_w,
+            })
+        elif isinstance(layer, AvgPoolLayer):
+            steps.append({**common, "op": "AvgPool",
+                "kernel_h": layer.kernel_h, "kernel_w": layer.kernel_w,
+                "stride_h": layer.stride_h, "stride_w": layer.stride_w,
+                "pad_h": layer.pad_h,       "pad_w": layer.pad_w,
+                "count_include_pad": layer.count_include_pad,
+            })
+        elif isinstance(layer, SoftmaxLayer):
+            entry = {**common, "op": "Softmax", "axis": layer.axis}
+            if softmax_kernel_dir_rel is not None:
+                sN, sD = int(softmax_shape[0]), int(softmax_shape[1])  # type: ignore[index]
+                entry["on_pe"] = True
+                entry["layer_dir"] = softmax_kernel_dir_rel
+                entry["kernel_N"] = sN
+                entry["kernel_D"] = sD
+                entry["dtype"] = dtype
+            steps.append(entry)
+        elif isinstance(layer, ClipLayer):
+            steps.append({**common, "op": "Clip",
+                          "min": layer.min_val, "max": layer.max_val})
+        elif isinstance(layer, ConcatLayer):
+            steps.append({**common, "op": "Concat", "axis": layer.axis})
+        elif isinstance(layer, IdentityLayer):
+            steps.append({**common, "op": "Identity"})
+        elif isinstance(layer, GeluLayer):
+            entry = {**common, "op": "Gelu", "approximate": layer.approximate}
+            if gelu_kernel_dir_rel is not None:
+                gN, gD = int(gelu_shape[0]), int(gelu_shape[1])  # type: ignore[index]
+                entry["on_pe"] = True
+                entry["layer_dir"] = gelu_kernel_dir_rel
+                entry["kernel_N"] = gN
+                entry["D"] = gD
+                entry["dtype"] = "fp16"
+            steps.append(entry)
+        elif isinstance(layer, TransposeLayer):
+            steps.append({**common, "op": "Transpose", "perm": list(layer.perm)})
+        elif isinstance(layer, MatMulLayer):
+            entry = {**common, "op": "MatMul", "dtype": dtype}
+            # v1.60: SUMMA takes priority over row-shard MatMul when both
+            # are configured AND the layer's compile-time shape matches
+            # the configured grid. Otherwise fall through to the
+            # existing matmul-on-pe (row-shard) path or host fallback.
+            routed = False
+            if summa_kernel_dir_rel is not None and summa_match_shape is not None:
+                # We don't have the layer's M/K/N at parse time generically
+                # (MatMul shape depends on graph trace). The runtime
+                # dispatcher will re-check shapes; here we mark the step
+                # eligible by referencing the SUMMA kernel dir.
+                sP, sMt, sKt, sNt = (int(summa_shape[0]), int(summa_shape[1]),  # type: ignore[index]
+                                     int(summa_shape[2]), int(summa_shape[3]))
+                entry["summa"] = True
+                entry["on_pe"] = True
+                entry["layer_dir"] = summa_kernel_dir_rel
+                entry["P"] = sP
+                entry["Mt"] = sMt
+                entry["Kt"] = sKt
+                entry["Nt"] = sNt
+                entry["expected_M"] = sMt * sP
+                entry["expected_K"] = sKt * sP
+                entry["expected_N"] = sNt * sP
+                routed = True
+            if not routed and matmul_kernel_dir_rel is not None:
+                mN, mK, mM = int(matmul_shape[0]), int(matmul_shape[1]), int(matmul_shape[2])  # type: ignore[index]
+                entry["on_pe"] = True
+                entry["layer_dir"] = matmul_kernel_dir_rel
+                entry["kernel_N"] = mN
+                entry["K"] = mK
+                entry["M"] = mM
+            steps.append(entry)
+        elif isinstance(layer, FusedAttentionLayer):
+            entry = {**common, "op": "FusedAttention", "scale": float(layer.scale)}
+            if fused_attn_kernel_dir_rel is not None:
+                fN_q, fN_k, fd_k, fd_v = (int(fused_attn_shape[0]), int(fused_attn_shape[1]),  # type: ignore[index]
+                                          int(fused_attn_shape[2]), int(fused_attn_shape[3]))
+                entry["on_pe"] = True
+                entry["layer_dir"] = fused_attn_kernel_dir_rel
+                entry["kernel_N_q"] = fN_q
+                entry["N_k"] = fN_k
+                entry["d_k"] = fd_k
+                entry["d_v"] = fd_v
+                entry["dtype"] = dtype
+            steps.append(entry)
+        elif isinstance(layer, FusedMlpLayer):
+            # v1.65 Day 4: each fused MLP block has its own per-layer dir.
+            # v1.65 Day 18 follow-up: when fused_mlp_on_pe is set, mark
+            # the manifest step on_pe and (if Day 16 2D-grid fits at the
+            # requested batch) tag kernel_kind + tile dims so the
+            # diagnostic summary reflects the routed kernel. The pool
+            # driver reads per-layer meta.json regardless — these fields
+            # are for human / benchmark inspection.
+            in_dim   = int(layer.in_dim)
+            inter_dim = int(layer.inter_dim)
+            out_dim  = int(layer.out_dim)
+            activation = getattr(layer, "activation", "relu")
+            entry = {**common, "op": "FusedMlp",
+                     "in_dim": in_dim,
+                     "inter_dim": inter_dim,
+                     "out_dim": out_dim,
+                     "activation": activation,
+                     "layer_dir": f"fused_mlp_{fused_mlp_idx[0]}",
+                     "dtype": dtype}
+            # Parser only produces FusedMlpLayer when fused_mlp_on_pe
+            # was set on __main__ -> parse(); hence by construction
+            # being here means the on-PE fold ran. Surface the routed
+            # kernel kind + tile dims so the manifest summary reflects
+            # what the pool driver will actually do.
+            if dtype == "fp16":
+                grid_2d = (_pick_grid_fused_mlp_2d(in_dim, inter_dim,
+                                                     out_dim,
+                                                     int(fused_mlp_2d_batch))
+                            if fused_mlp_2d_on_pe else None)
+                if grid_2d is not None:
+                    P_row, P_col = grid_2d
+                    entry["on_pe"] = True
+                    entry["kernel_kind"] = "fused_mlp_2d"
+                    entry["B"]        = int(fused_mlp_2d_batch)
+                    entry["P_row"]    = int(P_row)
+                    entry["P_col"]    = int(P_col)
+                    entry["H_per_pe"] = in_dim   // int(P_row)
+                    entry["I_per_pe"] = inter_dim // int(P_col)
+                else:
+                    # 1D kernel path; per-layer meta.json carries the
+                    # per-PE shape. Mark on_pe so the orchestrator routes
+                    # through the pool driver.
+                    try:
+                        _pick_width_fused_mlp(in_dim, inter_dim, out_dim)
+                        entry["on_pe"] = True
+                        entry["kernel_kind"] = "fused_mlp"
+                    except OverflowError:
+                        # 1D doesn't fit either; leave on_pe unset so the
+                        # orchestrator falls back to host.
+                        pass
+            steps.append(entry)
+            fused_mlp_idx[0] += 1
+        elif isinstance(layer, BinaryOpLayer):
+            entry = {**common, "op": layer.op}
+            if layer.const_value is not None:
+                # Save the constant alongside other layer assets.
+                bin_idx = binary_idx[0]
+                bin_dir = build / f"binop_{bin_idx}"
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(bin_dir / "weights.npz", const=np.asarray(layer.const_value, dtype=np.float32))
+                entry["layer_dir"] = f"binop_{bin_idx}"
+                binary_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, LayerNormLayer):
+            ln_idx = layer_norm_idx[0]
+            ln_dir = build / f"layernorm_{ln_idx}"
+            ln_dir.mkdir(parents=True, exist_ok=True)
+            np.savez(ln_dir / "weights.npz", gamma=layer.weight, beta=layer.bias)
+            D = int(layer.weight.shape[-1])
+            # Normalize seq_len input to a list of buckets.
+            buckets: list[int] = []
+            if layernorm_seq_len is not None:
+                if isinstance(layernorm_seq_len, int):
+                    buckets = [layernorm_seq_len]
+                else:
+                    buckets = sorted(set(int(s) for s in layernorm_seq_len))
+            on_pe = layernorm_on_pe and (layer.axis in (-1, 0)) and bool(buckets)
+            entry = {**common, "op": "LayerNorm",
+                     "axis": layer.axis, "epsilon": layer.epsilon,
+                     "layer_dir": f"layernorm_{ln_idx}",
+                     "on_pe": on_pe,
+                     "D": D,
+                     "dtype": dtype}
+            if on_pe:
+                for N in buckets:
+                    bucket_dir = ln_dir / f"n{N}"
+                    bucket_dir.mkdir(parents=True, exist_ok=True)
+                    _emit_layernorm_kernel(bucket_dir, N, D, float(layer.epsilon), dtype=dtype)
+                # Per-step meta carries the full bucket list and shared D/eps.
+                meta = {"kernel_buckets": buckets, "D": D, "eps": float(layer.epsilon)}
+                (ln_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                entry["kernel_buckets"] = buckets
+                # Backwards compat: keep kernel_N pointing at the smallest bucket
+                # (orchestrator's old shape-mismatch fallback path triggers off it).
+                entry["kernel_N"] = buckets[0]
+            steps.append(entry)
+            layer_norm_idx[0] += 1
+        elif isinstance(layer, FusedLnAddLayer):
+            # v1.65 Day 11: fused Add+LayerNorm. Per-step layer_dir (same
+            # pattern as LayerNorm — each step has its own gamma/beta).
+            # Bucket list reuses --layernorm-seq-len for parsimony; the
+            # ln_add_on_pe flag turns the emit path on.
+            ln_add_idx = ln_add_layer_idx[0]
+            ln_add_dir = build / f"fused_ln_add_{ln_add_idx}"
+            ln_add_dir.mkdir(parents=True, exist_ok=True)
+            np.savez(ln_add_dir / "weights.npz", gamma=layer.weight, beta=layer.bias)
+            D = int(layer.weight.shape[-1])
+            buckets: list[int] = []
+            if layernorm_seq_len is not None:
+                if isinstance(layernorm_seq_len, int):
+                    buckets = [layernorm_seq_len]
+                else:
+                    buckets = sorted(set(int(s) for s in layernorm_seq_len))
+            on_pe = bool(ln_add_on_pe) and (dtype == "fp16") and bool(buckets) and (D % 2 == 0)
+            entry = {**common, "op": "FusedLnAdd",
+                     "epsilon": float(layer.epsilon),
+                     "layer_dir": f"fused_ln_add_{ln_add_idx}",
+                     "on_pe": on_pe,
+                     "D": D,
+                     "dtype": dtype}
+            if on_pe:
+                for N in buckets:
+                    bucket_dir = ln_add_dir / f"n{N}"
+                    bucket_dir.mkdir(parents=True, exist_ok=True)
+                    _emit_ln_add_kernel(bucket_dir, N, D, float(layer.epsilon), dtype="fp16")
+                meta = {"kernel_buckets": buckets, "D": D, "eps": float(layer.epsilon),
+                        "dtype": "fp16", "op": "FusedLnAdd"}
+                (ln_add_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                entry["kernel_buckets"] = buckets
+                entry["kernel_N"] = buckets[0]
+            steps.append(entry)
+            ln_add_layer_idx[0] += 1
+        elif isinstance(layer, RmsNormLayer):
+            rms_idx = rmsnorm_idx[0]
+            rms_dir = build / f"rmsnorm_{rms_idx}"
+            rms_dir.mkdir(parents=True, exist_ok=True)
+            np.savez(rms_dir / "weights.npz", gamma=layer.weight)
+            D = int(layer.weight.shape[-1])
+            # v1.51: under --dtype fp16 + an LN seq_len list (re-used as
+            # the RMSNorm bucket spec, since RMSNorm shares the per-token
+            # PE-strip pattern), emit on-PE rmsnorm_f16 kernels per bucket.
+            # Under fp32 (or no buckets) RMSNorm stays host-only via numpy
+            # — there is no f32 on-PE RMSNorm kernel in the repo today.
+            buckets: list[int] = []
+            if layernorm_seq_len is not None:
+                if isinstance(layernorm_seq_len, int):
+                    buckets = [layernorm_seq_len]
+                else:
+                    buckets = sorted(set(int(s) for s in layernorm_seq_len))
+            rms_on_pe = (dtype == "fp16") and bool(buckets) and (D % 2 == 0)
+            entry = {**common, "op": "RmsNorm",
+                     "epsilon": layer.epsilon,
+                     "layer_dir": f"rmsnorm_{rms_idx}",
+                     "D": D,
+                     "dtype": dtype,
+                     "on_pe": rms_on_pe}
+            if rms_on_pe:
+                for N in buckets:
+                    bucket_dir = rms_dir / f"n{N}"
+                    bucket_dir.mkdir(parents=True, exist_ok=True)
+                    _emit_rmsnorm_kernel(bucket_dir, N, D, float(layer.epsilon), dtype=dtype)
+                meta = {"kernel_buckets": buckets, "D": D, "eps": float(layer.epsilon),
+                        "dtype": dtype}
+                (rms_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                entry["kernel_buckets"] = buckets
+                entry["kernel_N"] = buckets[0]
+            steps.append(entry)
+            rmsnorm_idx[0] += 1
+        elif isinstance(layer, ReshapeLayer):
+            steps.append({**common, "op": "Reshape", "target_shape": list(layer.target_shape)})
+        elif isinstance(layer, GatherLayer):
+            entry = {**common, "op": "Gather", "axis": layer.axis}
+            if layer.weight.size == 0 and layer.indices is None:
+                # Runtime mode: both data and indices are activations.
+                # No saved weights needed.
+                entry["mode"] = "runtime"
+            else:
+                g_idx = gather_idx[0]
+                g_dir = build / f"gather_{g_idx}"
+                g_dir.mkdir(parents=True, exist_ok=True)
+                if layer.indices is not None:
+                    np.savez(g_dir / "weights.npz", indices=layer.indices)
+                    entry["mode"] = "indices_const"
+                else:
+                    np.savez(g_dir / "weights.npz", data=layer.weight)
+                    entry["mode"] = "data_const"
+                entry["layer_dir"] = f"gather_{g_idx}"
+                # v1.65 Day 13: on-PE embedding-lookup Gather.
+                # Applies when:
+                #   - mode is data_const (embedding table)
+                #   - dtype is fp16
+                #   - gather_on_pe flag is set
+                #   - gather_shape (V, D, N) is provided
+                #   - axis == 0 (rows of the table)
+                #   - layer.weight shape matches (V, D)
+                #   - shape fits the single-PE budget
+                # Otherwise the orchestrator falls back to numpy take.
+                if (entry["mode"] == "data_const"
+                        and dtype == "fp16"
+                        and gather_on_pe
+                        and gather_shape is not None
+                        and layer.axis == 0
+                        and layer.weight.ndim == 2):
+                    gV, gD, gN = int(gather_shape[0]), int(gather_shape[1]), int(gather_shape[2])
+                    wV, wD = int(layer.weight.shape[0]), int(layer.weight.shape[1])
+                    if wV <= gV and wD == gD:
+                        if _gather_shape_fits(gV, gD, gN):
+                            _emit_gather_kernel(g_dir, gV, gD, gN, dtype="fp16")
+                            entry["on_pe"] = True
+                            entry["kernel_kind"] = "gather_single"
+                            entry["V"] = gV
+                            entry["D"] = gD
+                            entry["kernel_N"] = gN
+                            entry["dtype"] = "fp16"
+                        else:
+                            # v1.65 Day 18 #3 Phase 2-N: row-shard the
+                            # embedding table across P_col PEs when the
+                            # single-PE budget is exceeded.
+                            P_col = _pick_gather_grid(gV, gD, gN)
+                            if P_col is not None:
+                                _emit_gather_multi_kernel(g_dir, gV, gD, gN, P_col, dtype="fp16")
+                                entry["on_pe"] = True
+                                entry["kernel_kind"] = "gather_multi"
+                                entry["V"] = gV
+                                entry["D"] = gD
+                                entry["kernel_N"] = gN
+                                entry["P_col"] = int(P_col)
+                                entry["V_per_pe"] = int(gV // P_col)
+                                entry["dtype"] = "fp16"
+                            else:
+                                # v1.65 Day 18 #3 Phase 3: chunk N across
+                                # sequential reduce passes so the per-PE
+                                # f32 partial scratch is N_TILE*D, not
+                                # N*D. Expands the reachable shape space.
+                                chunked = _pick_gather_grid_chunked(gV, gD, gN)
+                                if chunked is not None:
+                                    P_col, N_TILE = chunked
+                                    _emit_gather_multi_chunked_kernel(
+                                        g_dir, gV, gD, gN, N_TILE, P_col,
+                                        dtype="fp16")
+                                    entry["on_pe"] = True
+                                    entry["kernel_kind"] = "gather_multi_chunked"
+                                    entry["V"] = gV
+                                    entry["D"] = gD
+                                    entry["kernel_N"] = gN
+                                    entry["N_TILE"] = int(N_TILE)
+                                    entry["P_col"] = int(P_col)
+                                    entry["V_per_pe"] = int(gV // P_col)
+                                    entry["dtype"] = "fp16"
+                                else:
+                                    # v1.65 Day 18 #3 Phase 5: host-tiled.
+                                    # Compile the Phase 2 kernel with N
+                                    # := N_HOST_TILE and let the host
+                                    # loop N/N_HOST_TILE times per call.
+                                    # Drops the on-PE y[N*D] buffer to
+                                    # y[N_HOST_TILE*D], unlocking
+                                    # DistilBERT-scale (V=30522 D=768)
+                                    # where Phase 3's full y[N*D]=24KB
+                                    # was the bottleneck.
+                                    host_tiled = _pick_gather_grid_host_tiled(
+                                        gV, gD, gN)
+                                    if host_tiled is not None:
+                                        P_col, N_HOST_TILE = host_tiled
+                                        _emit_gather_multi_host_tiled_kernel(
+                                            g_dir, gV, gD, gN, N_HOST_TILE,
+                                            P_col, dtype="fp16")
+                                        entry["on_pe"] = True
+                                        entry["kernel_kind"] = "gather_multi_host_tiled"
+                                        entry["V"] = gV
+                                        entry["D"] = gD
+                                        entry["kernel_N"] = int(N_HOST_TILE)
+                                        entry["N_HOST"] = gN
+                                        entry["N_HOST_TILE"] = int(N_HOST_TILE)
+                                        entry["P_col"] = int(P_col)
+                                        # Phase 5 uses ceil-div to allow
+                                        # zero-padded V (DistilBERT is
+                                        # not divisible by power-of-2
+                                        # P_col candidates).
+                                        entry["V_per_pe"] = int(-(-gV // P_col))
+                                        entry["dtype"] = "fp16"
+                gather_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, WhereLayer):
+            entry = {**common, "op": "Where"}
+            saved = {}
+            if layer.cond_const is not None: saved["cond"] = np.asarray(layer.cond_const)
+            if layer.x_const    is not None: saved["x"]    = np.asarray(layer.x_const, dtype=np.float32)
+            if layer.y_const    is not None: saved["y"]    = np.asarray(layer.y_const, dtype=np.float32)
+            if saved:
+                w_idx = where_idx[0]
+                w_dir = build / f"where_{w_idx}"
+                w_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(w_dir / "weights.npz", **saved)
+                entry["layer_dir"] = f"where_{w_idx}"
+                entry["const_keys"] = list(saved.keys())
+                where_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, ScatterNDLayer):
+            entry = {**common, "op": "ScatterND"}
+            saved = {}
+            if layer.data_const    is not None: saved["data"]    = np.asarray(layer.data_const)
+            if layer.indices_const is not None: saved["indices"] = np.asarray(layer.indices_const, dtype=np.int64)
+            if layer.updates_const is not None: saved["updates"] = np.asarray(layer.updates_const)
+            if saved:
+                s_idx = scatternd_idx[0]
+                s_dir = build / f"scatternd_{s_idx}"
+                s_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(s_dir / "weights.npz", **saved)
+                entry["layer_dir"] = f"scatternd_{s_idx}"
+                entry["const_keys"] = list(saved.keys())
+                scatternd_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, GreaterLayer):
+            entry = {**common, "op": "Greater"}
+            saved = {}
+            if layer.a_const is not None: saved["a"] = np.asarray(layer.a_const)
+            if layer.b_const is not None: saved["b"] = np.asarray(layer.b_const)
+            if saved:
+                g_idx = greater_idx[0]
+                g_dir = build / f"greater_{g_idx}"
+                g_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(g_dir / "weights.npz", **saved)
+                entry["layer_dir"] = f"greater_{g_idx}"
+                entry["const_keys"] = list(saved.keys())
+                greater_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, TriluLayer):
+            entry = {**common, "op": "Trilu", "upper": int(layer.upper)}
+            if layer.k_const is not None:
+                t_idx = trilu_idx[0]
+                t_dir = build / f"trilu_{t_idx}"
+                t_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(t_dir / "weights.npz", k=np.asarray(layer.k_const, dtype=np.int64))
+                entry["layer_dir"] = f"trilu_{t_idx}"
+                entry["const_keys"] = ["k"]
+                trilu_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, OrtFallbackLayer):
+            of_idx = ort_fallback_idx[0]
+            of_dir = build / f"ort_fallback_{of_idx}"
+            of_dir.mkdir(parents=True, exist_ok=True)
+            (of_dir / "model.onnx").write_bytes(layer.onnx_bytes)
+            entry = {**common, "op": "OrtFallback",
+                     "op_type": layer.op_type,
+                     "outputs": list(layer.outputs),
+                     "layer_dir": f"ort_fallback_{of_idx}"}
+            steps.append(entry)
+            ort_fallback_idx[0] += 1
+        elif isinstance(layer, ExpandLayer):
+            steps.append({**common, "op": "Expand", "target_shape": layer.target_shape})
+        elif isinstance(layer, SliceLayer):
+            steps.append({**common, "op": "Slice",
+                          "starts": list(layer.starts), "ends": list(layer.ends),
+                          "axes": list(layer.axes), "steps": list(layer.steps),
+                          "runtime_slots": list(layer.runtime_slots)})
+        elif isinstance(layer, EqualLayer):
+            entry = {**common, "op": "Equal"}
+            if layer.const_value is not None:
+                e_idx = equal_idx[0]
+                e_dir = build / f"equal_{e_idx}"
+                e_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(e_dir / "weights.npz", const=np.asarray(layer.const_value))
+                entry["layer_dir"] = f"equal_{e_idx}"
+                equal_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, UnsqueezeLayer):
+            steps.append({**common, "op": "Unsqueeze", "axes": list(layer.axes)})
+        elif isinstance(layer, UnaryOpLayer):
+            entry = {**common, "op": layer.op}
+            if layer.op == "Erf" and erf_kernel_dir_rel is not None:
+                eN, eD = int(erf_shape[0]), int(erf_shape[1])  # type: ignore[index]
+                entry["on_pe"] = True
+                entry["layer_dir"] = erf_kernel_dir_rel
+                entry["kernel_N"] = eN
+                entry["kernel_D"] = eD
+                entry["dtype"] = dtype
+            steps.append(entry)
+        elif isinstance(layer, PowLayer):
+            steps.append({**common, "op": "Pow", "exponent": layer.exponent})
+        elif isinstance(layer, ReduceMeanLayer):
+            steps.append({**common, "op": "ReduceMean",
+                          "axes": list(layer.axes), "keepdims": layer.keepdims})
+        elif isinstance(layer, SubLayer):
+            entry = {**common, "op": "Sub", "const_on_lhs": layer.const_on_lhs}
+            if layer.const_value is not None:
+                s_idx = sub_idx[0]
+                s_dir = build / f"sub_{s_idx}"
+                s_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(s_dir / "weights.npz", const=np.asarray(layer.const_value, dtype=np.float32))
+                entry["layer_dir"] = f"sub_{s_idx}"
+                sub_idx[0] += 1
+            steps.append(entry)
+        elif isinstance(layer, CastLayer):
+            steps.append({**common, "op": "Cast", "to": layer.to})
+        elif isinstance(layer, SqueezeLayer):
+            steps.append({**common, "op": "Squeeze", "axes": list(layer.axes)})
+        elif isinstance(layer, SplitLayer):
+            steps.append({**common, "op": "Split", "axis": layer.axis,
+                          "split_sizes": list(layer.split_sizes),
+                          "outputs": list(layer.outputs)})
+        elif isinstance(layer, ShapeLayer):
+            steps.append({**common, "op": "Shape"})
+        elif isinstance(layer, RangeLayer):
+            steps.append({**common, "op": "Range"})
+        elif isinstance(layer, ConstantOfShapeLayer):
+            steps.append({**common, "op": "ConstantOfShape",
+                          "fill_value": layer.fill_value, "fill_dtype": layer.fill_dtype})
+        elif isinstance(layer, ResidualAddLayer):
+            steps.append({**common, "op": "ResidualAdd"})
+        else:
+            raise CNNEmitError(f"unsupported layer type {type(layer).__name__}")
+
+    manifest = {
+        "input_shape": list(input_shape),
+        "input_tensor_name": onnx_input_name,
+        "input_tensor_names": list(onnx_input_names) if onnx_input_names else [onnx_input_name],
+        "output_tensor_name": model.layers[-1].output if model.layers else "",
+        "steps": steps,
+    }
+    (build / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _auto_pick(model: "ParsedModel", seq_len: int) -> dict:
+    """v1.65 Day 17 #2: walk the parsed IR and derive on-PE flag values
+    from layer dims + a single seq_len.
+
+    Phase 1 covers the elementwise + lookup ops where the shape is
+    unambiguous from the IR:
+      - LayerNorm / RMSNorm:  D = layer.weight.shape[-1]
+      - GELU:                 (seq_len, D)  where D is the prev/next
+                              layer's hidden dim
+      - Erf:                  (seq_len, D)
+      - Gather (data_const, embedding):  (V, D, seq_len) if the table
+                              fits the single-PE budget
+      - FusedMlp:             enabled if ANY Gemm-ReLU-Gemm pattern
+                              would fold; 2D enabled if any shape
+                              needs 2D budget
+      - FusedLnAdd:           enabled if any Add->LN pattern exists
+
+    Deferred to Phase 2: MatMul / Softmax / FusedAttention / SUMMA
+    shape picks (these depend on attention head dims that need shape
+    propagation from the IR, not just layer dims).
+
+    Returns a dict of kwargs suitable for splatting into emit_cnn.
+    Caller can override any individual key.
+    """
+    from .parser import (FusedLnAddLayer, FusedMlpLayer, GatherLayer,
+                          GeluLayer, GemmLayer, LayerNormLayer, MatMulLayer,
+                          ReluLayer, RmsNormLayer)
+    picks: dict = {"_auto_picked": []}
+
+    # Find a representative hidden dim from the first Gemm or LN we see.
+    d_model = None
+    for layer in model.layers:
+        if isinstance(layer, (GemmLayer, MatMulLayer)):
+            d_model = int(layer.in_dim)
+            break
+        if isinstance(layer, (LayerNormLayer, RmsNormLayer)):
+            d_model = int(layer.weight.shape[-1])
+            break
+    if d_model is None:
+        # Nothing to auto-pick if there's no compute layer at all.
+        return picks
+
+    # --- LayerNorm seq_len bucket (also used by RMSNorm + FusedLnAdd) ---
+    has_ln = any(isinstance(l, (LayerNormLayer, RmsNormLayer, FusedLnAddLayer))
+                  for l in model.layers)
+    if has_ln:
+        picks["layernorm_on_pe"] = True
+        picks["layernorm_seq_len"] = int(seq_len)
+        picks["_auto_picked"].append(f"layernorm_on_pe + seq_len={seq_len}")
+
+    # --- FusedLnAdd ---
+    # v1.65 Day 18 follow-up: dry parse doesn't run the Add->LN fold,
+    # so FusedLnAddLayer is rare in the dry IR. Detect the raw pattern
+    # instead: ResidualAddLayer / BinaryOp(op="Add") followed by a
+    # LayerNormLayer that consumes its output. DistilBERT / BERT / GPT
+    # use this canonical pattern post-attention and post-FFN.
+    from .parser import (BinaryOpLayer, ResidualAddLayer)  # type: ignore
+    raw_add_then_ln = False
+    for i in range(len(model.layers) - 1):
+        a = model.layers[i]
+        b = model.layers[i + 1]
+        is_add = (isinstance(a, ResidualAddLayer)
+                   or (isinstance(a, BinaryOpLayer)
+                       and getattr(a, "op", None) == "Add"))
+        if is_add and isinstance(b, LayerNormLayer):
+            if (a.output in (b.inputs or [])):
+                raw_add_then_ln = True
+                break
+    if raw_add_then_ln or any(isinstance(l, FusedLnAddLayer) for l in model.layers):
+        picks["ln_add_on_pe"] = True
+        picks["_auto_picked"].append("ln_add_on_pe (Add->LN pattern present)")
+
+    # --- GELU ---
+    if any(isinstance(l, GeluLayer) for l in model.layers):
+        # GELU is elementwise; shape is (seq_len, D) where D is d_model.
+        # D must be even for u32-paired f16 transfer.
+        gD = d_model if d_model % 2 == 0 else d_model + (d_model % 2)
+        picks["gelu_on_pe"] = True
+        picks["gelu_shape"] = (int(seq_len), int(gD))
+        picks["_auto_picked"].append(f"gelu_on_pe + shape=({seq_len}, {gD})")
+
+    # --- Erf (rare standalone outside attention) ---
+    if any(getattr(l, "op", None) == "Erf" for l in model.layers):
+        picks["erf_on_pe"] = True
+        picks["erf_shape"] = (int(seq_len), int(d_model))
+        picks["_auto_picked"].append(f"erf_on_pe + shape=({seq_len}, {d_model})")
+
+    # --- Gather (embedding lookup) — only if data_const + fits ---
+    for layer in model.layers:
+        if not isinstance(layer, GatherLayer):
+            continue
+        # Only the embedding-table case (data_const with axis=0)
+        if layer.weight.size == 0 or layer.weight.ndim != 2 or layer.axis != 0:
+            continue
+        V = int(layer.weight.shape[0])
+        D = int(layer.weight.shape[1])
+        if D % 2:
+            break
+        N = int(seq_len)
+        if (N * D) % 2:
+            break
+        # v1.65 Day 18 #3 Phase 2-N / Phase 3: try single-PE -> multi-PE
+        # -> multi-PE chunked. Only skip auto-on if none of the three
+        # paths fit.
+        if _gather_shape_fits(V, D, N):
+            picks["gather_on_pe"] = True
+            picks["gather_shape"] = (V, D, N)
+            picks["_auto_picked"].append(f"gather_on_pe single-PE + shape=({V}, {D}, {N})")
+        elif (P_pick := _pick_gather_grid(V, D, N)) is not None:
+            picks["gather_on_pe"] = True
+            picks["gather_shape"] = (V, D, N)
+            picks["_auto_picked"].append(
+                f"gather_on_pe multi-PE P_col={P_pick} + shape=({V}, {D}, {N})"
+            )
+        elif (chunked := _pick_gather_grid_chunked(V, D, N)) is not None:
+            P_pick2, N_TILE_pick = chunked
+            picks["gather_on_pe"] = True
+            picks["gather_shape"] = (V, D, N)
+            picks["_auto_picked"].append(
+                f"gather_on_pe multi-PE chunked P_col={P_pick2} N_TILE={N_TILE_pick} "
+                f"+ shape=({V}, {D}, {N})"
+            )
+        elif (host_tiled := _pick_gather_grid_host_tiled(V, D, N)) is not None:
+            P_pick3, N_HOST_TILE_pick = host_tiled
+            picks["gather_on_pe"] = True
+            picks["gather_shape"] = (V, D, N)
+            picks["_auto_picked"].append(
+                f"gather_on_pe multi-PE host-tiled P_col={P_pick3} "
+                f"N_HOST_TILE={N_HOST_TILE_pick} ({N // N_HOST_TILE_pick} host launches) "
+                f"+ shape=({V}, {D}, {N})"
+            )
+        else:
+            picks["_auto_picked"].append(
+                f"gather skipped (V={V}, D={D}, N={N} fits none: single/multi/chunked/host-tiled)"
+            )
+        break  # take first
+
+    # --- Fused MLP (1D + 2D both opt-in; parser picks per shape) ---
+    # v1.65 Day 18 #1c follow-up: dry-parse IR splits nn.Linear as
+    # MatMul+Add(bias) on DistilBERT/BERT/GPT exports. Run a speculative
+    # _coalesce_gemm_add_bias on a copy of the layer list so this
+    # scanner sees the same Gemm-with-bias form the production parser
+    # will see when fused_mlp_on_pe is enabled. Also detect Gelu as the
+    # inner activation (DistilBERT FFN), not just Relu.
+    from .parser import _coalesce_gemm_add_bias  # type: ignore
+    try:
+        coalesced = _coalesce_gemm_add_bias(list(model.layers))
+    except Exception:
+        # Defensive: if the coalescer doesn't accept this IR shape
+        # (legacy fixtures, mocks), fall back to the raw layer list.
+        coalesced = list(model.layers)
+
+    has_relu_ffn = False
+    has_gelu_ffn = False
+    needs_2d = False
+    for i in range(len(coalesced) - 2):
+        g1 = coalesced[i]
+        act = coalesced[i + 1]
+        g2 = coalesced[i + 2]
+        if not (isinstance(g1, GemmLayer) and isinstance(g2, GemmLayer)
+                and g1.out_dim == g2.in_dim):
+            continue
+        if isinstance(act, ReluLayer):
+            has_relu_ffn = True
+        elif isinstance(act, GeluLayer):
+            has_gelu_ffn = True
+        else:
+            continue
+        in_dim, inter_dim, out_dim = (
+            int(g1.in_dim), int(g1.out_dim), int(g2.out_dim))
+        # 1D fits?
+        try:
+            _pick_width_fused_mlp(in_dim, inter_dim, out_dim)
+        except OverflowError:
+            # 1D doesn't fit; check 2D.
+            if _pick_grid_fused_mlp_2d(in_dim, inter_dim, out_dim,
+                                          int(seq_len)) is not None:
+                needs_2d = True
+    if any(isinstance(l, FusedMlpLayer) for l in model.layers):
+        # IR already has explicit FusedMlpLayer (rare path; usually the
+        # dry parse omits the fold so this fires only for fixtures).
+        has_relu_ffn = True
+
+    if has_relu_ffn or has_gelu_ffn:
+        picks["fused_mlp_on_pe"] = True
+        if has_gelu_ffn:
+            picks["fused_mlp_allow_gelu"] = True
+        if needs_2d:
+            picks["fused_mlp_2d_on_pe"] = True
+            picks["fused_mlp_2d_batch"] = int(seq_len)
+            picks["_auto_picked"].append(
+                f"fused_mlp_on_pe + 2d (batch={seq_len})"
+                + (" + allow_gelu" if has_gelu_ffn else "")
+            )
+        else:
+            picks["_auto_picked"].append(
+                "fused_mlp_on_pe (1D)"
+                + (" + allow_gelu" if has_gelu_ffn else "")
+            )
+
+    return picks
+
+
+def emit_cnn(model: ParsedModel, build_dir: str | Path, input_shape: tuple[int, ...],
+             onnx_input_name: str = "input",
+             onnx_input_names: list[str] | None = None,
+             depthwise_on_pe: bool = False,
+             layernorm_on_pe: bool = False,
+             layernorm_seq_len: int | list[int] | None = None,
+             erf_on_pe: bool = False,
+             erf_shape: tuple[int, int] | None = None,
+             gelu_on_pe: bool = False,
+             gelu_shape: tuple[int, int] | None = None,
+             softmax_on_pe: bool = False,
+             softmax_shape: tuple[int, int] | None = None,
+             matmul_on_pe: bool = False,
+             matmul_shape: tuple[int, int, int] | None = None,
+             summa_on_pe: bool = False,
+             summa_shape: tuple[int, int, int, int] | None = None,
+             summa_rect_on_pe: bool = False,
+             summa_rect_shape: tuple[int, int, int, int, int] | None = None,
+             fused_attention_on_pe: bool = False,
+             fused_attn_shape: tuple[int, int, int, int] | None = None,
+             ln_add_on_pe: bool = False,
+             gather_on_pe: bool = False,
+             gather_shape: tuple[int, int, int] | None = None,
+             fused_mlp_2d_on_pe: bool = False,
+             fused_mlp_2d_batch: int = 16,
+             dtype: str = "fp32",
+             gemm_batch: int = 1,
+             batch_parallel: int = 0) -> Path:
+    """Write a per-layer build dir for a CNN-style ONNX model.
+
+    depthwise_on_pe: when True, emit on-PE CSL kernels for every
+    depthwise Conv layer (1xC PE strip per layer).
+    layernorm_on_pe: when True, emit on-PE CSL kernels for every
+    LayerNorm layer (1xN strip pinned to layernorm_seq_len). Falls
+    back to host at runtime if the actual seq_len mismatches.
+    dtype (v1.51): "fp32" (default) or "fp16". Under fp16, Gemm/MatMul/
+    LayerNorm/RMSNorm steps stage f16 kernel siblings (gemm_fp16.csl,
+    matmul_f16.csl, layernorm_f16.csl, rmsnorm_f16.csl) and the
+    manifest carries a per-step "dtype" field. Erf/Softmax/Attention
+    stay f32 in v1.51 (poly coeffs span 8 OoM and underflow in IEEE
+    f16; mixed precision lands in v1.52+). RMSNorm goes on-PE under
+    --dtype fp16 only — there is no f32 on-PE RMSNorm path yet.
+
+    batch_parallel (v1.70 Day 5e): when > 0, every Gemm emits a
+    wafer-parallel build dir with batch_size=batch_parallel slices
+    laid across fabric rows. ONE launch processes B distinct inputs
+    in parallel. Mutually exclusive with gemm_batch > 1 (the v1.61.5
+    sequential row-batched path). Requires dtype="fp16".
+    """
+    if dtype not in ("fp32", "fp16"):
+        raise ValueError(f"dtype must be 'fp32' or 'fp16', got {dtype!r}")
+    if batch_parallel:
+        if batch_parallel < 2:
+            raise ValueError(
+                f"batch_parallel must be >= 2 (or 0 to disable), got {batch_parallel}"
+            )
+        if dtype != "fp16":
+            raise ValueError("batch_parallel requires dtype='fp16'")
+        if gemm_batch != 1:
+            raise ValueError(
+                "batch_parallel and gemm_batch>1 are mutually exclusive batching strategies"
+            )
+    build = Path(build_dir)
+    build.mkdir(parents=True, exist_ok=True)
+
+    conv_idx = 0
+    dwconv_idx = 0
+    gemm_idx = 0
+    fmlp_idx = 0
+    for layer in model.layers:
+        if isinstance(layer, ConvLayer):
+            if layer.group > 1:
+                _emit_dwconv_layer(build / f"dwconv_{dwconv_idx}", layer,
+                                   on_pe=depthwise_on_pe, dtype=dtype)
+                dwconv_idx += 1
+            else:
+                _emit_conv_layer(build / f"conv_{conv_idx}", layer, dtype=dtype)
+                conv_idx += 1
+        elif isinstance(layer, FusedMlpLayer):
+            # v1.65 Day 4: each fused MLP block gets its own per-layer
+            # build dir under build/fused_mlp_N/. Pool _load_fused_mlp_fp16
+            # reads weights.npz + meta.json at session warmup.
+            # v1.65 Day 16: when --fused-mlp-2d-on-pe is set, route to
+            # the 2D-grid kernel (mlp_block_2d_f16.csl) which fits
+            # DistilBERT-scale FFN. Falls back to the 1D kernel for
+            # shapes the 1D path can handle.
+            target_dir = build / f"fused_mlp_{fmlp_idx}"
+            if fused_mlp_2d_on_pe and _pick_grid_fused_mlp_2d(
+                    int(layer.in_dim), int(layer.inter_dim),
+                    int(layer.out_dim), fused_mlp_2d_batch) is not None:
+                _emit_fused_mlp_2d_layer(target_dir, layer,
+                                          B=fused_mlp_2d_batch, dtype="fp16")
+            else:
+                _emit_fused_mlp_layer(target_dir, layer, dtype="fp16")
+            fmlp_idx += 1
+        elif isinstance(layer, GemmLayer):
+            layer_dir = build / f"gemm_{gemm_idx}"
+            # v1.62 Day 5: rect-SUMMA per-Gemm dispatch. If
+            # summa_rect_shape is set and this Gemm's (out_dim, in_dim)
+            # matches (Mt*P_row, Kt*P_col), emit a per-layer rect-SUMMA
+            # dir. Highest precedence — overrides batch_parallel and
+            # gemm_batch paths for shape-matched Gemms.
+            routed_summa_rect = False
+            if summa_rect_on_pe and summa_rect_shape is not None:
+                rPr, rPc, rMt, rKt, rNt = (int(s) for s in summa_rect_shape)
+                M_summa = rMt * rPr
+                K_summa = rKt * rPc
+                if layer.out_dim <= M_summa and layer.in_dim <= K_summa:
+                    layer_dir.mkdir(parents=True, exist_ok=True)
+                    _emit_summa_rect_kernel(
+                        layer_dir, rPr, rPc, rMt, rKt, rNt,
+                        dtype="fp16", gemm=layer,
+                    )
+                    routed_summa_rect = True
+            if not routed_summa_rect:
+                if batch_parallel:
+                    _emit_gemm_layer_batched_parallel(
+                        layer_dir, layer, batch_size=batch_parallel)
+                else:
+                    _emit_gemm_layer_for_cnn(layer_dir, layer,
+                                             dtype=dtype, batch_n=gemm_batch)
+            gemm_idx += 1
+        # Relu / MaxPool / Flatten / ResidualAdd: no per-layer build dir;
+        # orchestrator handles them host-side.
+
+    _emit_top_level_run(build, model, input_shape)
+    _emit_manifest(build, model, input_shape, onnx_input_name, onnx_input_names,
+                   layernorm_on_pe=layernorm_on_pe,
+                   layernorm_seq_len=layernorm_seq_len,
+                   erf_on_pe=erf_on_pe,
+                   erf_shape=erf_shape,
+                   gelu_on_pe=gelu_on_pe,
+                   gelu_shape=gelu_shape,
+                   softmax_on_pe=softmax_on_pe,
+                   softmax_shape=softmax_shape,
+                   matmul_on_pe=matmul_on_pe,
+                   matmul_shape=matmul_shape,
+                   summa_on_pe=summa_on_pe,
+                   summa_shape=summa_shape,
+                   summa_rect_on_pe=summa_rect_on_pe,
+                   summa_rect_shape=summa_rect_shape,
+                   fused_attention_on_pe=fused_attention_on_pe,
+                   fused_attn_shape=fused_attn_shape,
+                   ln_add_on_pe=ln_add_on_pe,
+                   gather_on_pe=gather_on_pe,
+                   gather_shape=gather_shape,
+                   fused_mlp_2d_on_pe=fused_mlp_2d_on_pe,
+                   fused_mlp_2d_batch=fused_mlp_2d_batch,
+                   gemm_batch=gemm_batch,
+                   batch_parallel=batch_parallel,
+                   dtype=dtype)
+    # Save any initializer that's referenced as a Layer input (i.e. a
+    # constant tensor used at runtime — ViT's CLS-token Expand result,
+    # GPT-2's stray fold artifacts, etc). Loaded into the activations
+    # dict at orchestrator startup.
+    referenced_inits: dict[str, np.ndarray] = {}
+    layer_input_names = set()
+    for layer in model.layers:
+        for inp in getattr(layer, "inputs", []):
+            layer_input_names.add(inp)
+    if hasattr(model, "_inits_extended"):
+        for name, arr in model._inits_extended.items():
+            if name in layer_input_names:
+                referenced_inits[name] = arr
+    if referenced_inits:
+        np.savez(build / "static_inputs.npz", **referenced_inits)
+    return build
+
+
+def _emit_dwconv_layer(layer_dir: Path, conv: ConvLayer, on_pe: bool = False,
+                        dtype: str = "fp32") -> None:
+    """Depthwise Conv. Two paths:
+
+    Default (host_only=True): per-channel filters + bias saved as
+    `weights.npz`; the orchestrator runs np-style depthwise on the
+    host. Used by every model so MobileNet etc. just work in the
+    host-only verification path.
+
+    on_pe=True (v1.16): emit a real on-PE CSL build. Layout is 1xC
+    (one PE per channel); each PE runs `dwconv.csl` (f32) or
+    `dwconv_f16.csl` (v1.65 Day 9) with its own [K=kh*kw] filter and
+    bias scalar.
+
+    dtype (v1.65 Day 9): "fp32" (default) or "fp16". Under fp16 the
+    kernel files swap to dwconv_f16.csl / dwconv_f16_layout.csl.
+    fp16 storage halves per-PE bytes (~58 B vs ~116 B at K=9 3x3) and
+    uses fmach (4 ops/cycle) instead of fmuls (2 ops/cycle); the
+    cycle win is modest at small K (~4% at K=10), bigger at larger K
+    (~18% at K=49).
+
+    fp16 constraint: K must be even (u32-paired f16 transfer). Odd K
+    (typical 3x3 = K=9) auto-pads up to K+1 with a zero filter tap.
+    """
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    # weight is [out_c=C, 1, kh, kw]; collapse the in_per_group=1 axis.
+    W = conv.weight.reshape(conv.out_channels, conv.kernel_h, conv.kernel_w)
+    np.savez(layer_dir / "weights.npz", W=W, b=conv.bias)
+    meta = {
+        "op": "DepthwiseConv",
+        "channels": conv.in_channels,
+        "kernel_h": conv.kernel_h, "kernel_w": conv.kernel_w,
+        "stride_h": conv.stride_h, "stride_w": conv.stride_w,
+        "pad_h": conv.pad_h,       "pad_w": conv.pad_w,
+        "host_only": not on_pe,
+        "on_pe": on_pe,
+        "dtype": dtype,
+    }
+    (layer_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if not on_pe:
+        return
+
+    # On-PE path: emit dwconv kernels + commands.sh + run_layer.py.
+    C = conv.in_channels
+    K_real = conv.kernel_h * conv.kernel_w
+    # v1.65 Day 9: f16 requires even K for u32-paired transfer.
+    # Pad odd K up to K+1 with a zero tap (filter and patch get an
+    # extra zero element so the dot product is mathematically unchanged).
+    if dtype == "fp16" and K_real % 2:
+        K = K_real + 1
+        meta["K_padded_for_fp16"] = K
+        (layer_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    else:
+        K = K_real
+    if dtype == "fp16":
+        _copy_kernel("dwconv_f16_layout.csl", layer_dir / "layout.csl")
+        _copy_kernel("dwconv_f16.csl",        layer_dir / "pe_program.csl")
+    else:
+        _copy_kernel("dwconv_layout.csl", layer_dir / "layout.csl")
+        _copy_kernel("dwconv.csl", layer_dir / "pe_program.csl")
+    fabric_w = C + 7
+    script = f"""#!/usr/bin/env bash
+# Auto-generated by onnx2csl: depthwise Conv on-PE compile.
+#   1xC layout, one PE per channel. C={C}, K={K} (kh={conv.kernel_h} * kw={conv.kernel_w}).
+set -eu
+
+cslc layout.csl \\
+    --params=C:{C},K:{K} \\
+    --memcpy --channels=1 \\
+    --arch=wse2 \\
+    --fabric-dims={fabric_w},3 --fabric-offsets=4,1 \\
+    -o out
+"""
+    target = layer_dir / "commands.sh"
+    target.write_bytes(script.encode("utf-8"))
+    try:
+        target.chmod(0o755)
+    except (PermissionError, NotImplementedError):
+        pass
+
+    (layer_dir / "run_layer.py").write_text(_DWCONV_RUN_LAYER, encoding="utf-8")

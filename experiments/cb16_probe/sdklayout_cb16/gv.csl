@@ -1,0 +1,22 @@
+// Minimal cb16 probe: a tiny f16 multiply.
+// If SdkLayout.compile(f16_type=CB16) re-interprets f16 vars as cb16
+// at the bit level, the same input bits give a different output.
+
+param input_bits: u16;
+export var x: f16;
+export var y: f16;
+export var x_bits: u16;
+export var y_bits: u16;
+
+const main_id = @get_local_task_id(8);
+task main() void {
+  x = @bitcast(f16, input_bits);
+  y = x * @as(f16, 2.0);
+  x_bits = @bitcast(u16, x);
+  y_bits = @bitcast(u16, y);
+}
+
+comptime {
+  @bind_local_task(main, main_id);
+  @activate(main_id);
+}

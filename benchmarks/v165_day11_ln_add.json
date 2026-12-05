@@ -1,0 +1,121 @@
+{
+  "version": "v1.65 Day 11",
+  "experiment": "Fused (residual Add + LayerNorm) on-PE kernel + emit_cnn wiring",
+  "_status": "SHIPPED. Kernel measured on simfab; full wiring through parser fold + emit_cnn + driver pool + CLI; 18 new structural tests + 305 prior tests = 323 total green, zero regressions.",
+
+  "_question": "Every transformer block does `y = LayerNorm(x + residual)` — that's two kernel launches (ResidualAdd + LayerNorm) with one host roundtrip in between. Can we fuse the Add into the LayerNorm kernel and save a launch per block?",
+  "_answer": "Yes. In-place fold `x = x + residual` as the first DSD op (one @faddh over D elements) — the rest of the LN body is byte-identical. fp16 only, mirrors layernorm_f16 pattern.",
+
+  "kernel": {
+    "files": [
+      "onnx2csl/kernels/ln_add_f16.csl",
+      "onnx2csl/kernels/ln_add_f16_layout.csl"
+    ],
+    "algorithm": [
+      "0. @faddh(x_dsd, x_dsd, residual_dsd)  — in-place fold residual into x",
+      "1. Steps 1-8 identical to layernorm_f16.csl operating on x+residual",
+      "   mean = sum(x_sum)/D",
+      "   var  = E[x_sum^2] - mean^2",
+      "   denom = invsqrt(var + eps)   [f32 fallback, scalar]",
+      "   scaled_gamma = gamma * denom",
+      "   scaled_beta  = beta + gamma * (-mean * denom)   [fmach]",
+      "   y = x_sum * scaled_gamma + scaled_beta"
+    ],
+    "storage_per_pe_at_d_768": "8 * 768 * 2 = 12 KB / 48 KB SRAM (+1 array vs LN-only)",
+    "io_protocol": "f16 in {x, residual, gamma, beta}, f16 out {y}, u32-paired memcpy"
+  },
+
+  "measured_simfab": {
+    "shape": "N=4 PEs, D=128 vector length",
+    "fused_ln_add_cycles_max": 1016,
+    "fused_ln_add_silicon_us": 1.20,
+    "fused_ln_add_max_abs_err": 7.80e-3,
+    "fused_ln_add_max_rel_err": 0.73,
+    "fused_ln_add_argmax_stable": true,
+    "bar": "max_abs_err < 0.1 (argmax-stable, same as layernorm_f16)"
+  },
+
+  "baseline_phase_x5_per_memory_rule": {
+    "_why": "feedback_baseline_before_optimization: every perf claim needs the un-optimized baseline measured first.",
+    "shape": "N=4 PEs, D=128 vector length (matches the fused measurement)",
+    "layernorm_only_cycles_max": 950,
+    "layernorm_only_silicon_us": 1.12,
+    "layernorm_only_max_abs_err": 1.05e-2,
+    "on_pe_delta_cycles": 66,
+    "on_pe_delta_pct": "+6.9%",
+    "_interpretation": "The on-PE delta is small (one extra @faddh body = ~D/2 cycles). The REAL win is not on-PE cycles — it's eliminating a host kernel-launch roundtrip per fusion. A standalone Add kernel call would cost the same body cycles PLUS the full launch overhead (memcpy_h2d for residual + launch boilerplate + memcpy_d2h ~ tens of microseconds). Wall-time delta needs the v1.65 Day 8 style fused-MLP measurement to quantify; deferred to a follow-up so this commit is just the kernel + wiring."
+  },
+
+  "wiring": {
+    "files_modified": [
+      "onnx2csl/parser.py — FusedLnAddLayer dataclass + _detect_ln_add_pattern fold + parse(detect_fused_ln_add=False) opt-in flag",
+      "onnx2csl/cnn_emitter.py — _emit_ln_add_kernel, _LN_ADD_RUN_LAYER_FP16 template, _load_ln_add_fp16/_run_ln_add_fp16 pool funcs, _load_layer + _run_layer dispatch, manifest FusedLnAddLayer branch, run.py orchestrator op==FusedLnAdd dispatch, ln_add_on_pe param plumbed through _emit_manifest + emit_cnn",
+      "onnx2csl/__main__.py — --ln-add-on-pe flag, fp16 validation, plumbed to parse() + emit_cnn()"
+    ],
+    "files_created": [
+      "onnx2csl/kernels/ln_add_f16.csl",
+      "onnx2csl/kernels/ln_add_f16_layout.csl",
+      "experiments/ln_add_f16_smoke/run_smoke.py + compile_wsl.sh + baseline_ln_wsl.sh",
+      "tests/test_v165_day11_ln_add_wiring.py — 18 structural tests"
+    ],
+    "_no_museum_per_memory_rule": "feedback_no_museum_kernels: kernel is wired through emit_cnn in the same sprint, not as 'we'll wire it later'."
+  },
+
+  "test_coverage": {
+    "parser_fold": [
+      "_detect_ln_add_pattern folds Add->LN into FusedLnAddLayer",
+      "Refuses to fold when Add output has more than one consumer (semantics-preserving)",
+      "parse(detect_fused_ln_add=False) leaves IR untouched (opt-in)"
+    ],
+    "kernel_emit": [
+      "_emit_ln_add_kernel writes layout.csl, pe_program.csl, meta.json, commands.sh, run_layer.py",
+      "meta.json has op=FusedLnAdd, kernel_N, D, eps, dtype",
+      "commands.sh has eps_bits + fabric-dims=(N+7),3",
+      "Rejects fp32 and odd D"
+    ],
+    "emit_cnn_plumbing": [
+      "ln_add_on_pe=True + seq_len bucket creates fused_ln_add_K/ + n{N}/ subdirs",
+      "Manifest step has on_pe + layer_dir + kernel_buckets + D + dtype",
+      "Default ln_add_on_pe=False leaves manifest step with on_pe=False",
+      "ln_add_on_pe=True without seq_len bucket falls back to host (on_pe=False in manifest)"
+    ],
+    "driver_pool": [
+      "_load_layer dispatches op==FusedLnAdd to _load_ln_add_fp16",
+      "_run_layer handles kk==ln_add_fp16 via _run_ln_add_fp16"
+    ],
+    "orchestrator": [
+      "run.py template reads ins[0] and ins[1], stacks them as [2, N, D] for call_kernel_session",
+      "Host fallback uses numpy layernorm(x+residual, gamma, beta, eps)"
+    ],
+    "cli": [
+      "--ln-add-on-pe flag present",
+      "Validation: requires --dtype fp16",
+      "Plumbed to parse(detect_fused_ln_add=...) and emit_cnn(ln_add_on_pe=...)"
+    ]
+  },
+
+  "test_summary": "18/18 new tests pass; 323 total (305 prior + 18 new), 4 skipped (simfab-gated). Zero regressions.",
+
+  "_what_this_unlocks": [
+    "Every transformer block (BERT/DistilBERT/ViT/GPT-2 post-norm style) saves one host kernel-launch roundtrip per Add->LayerNorm fusion.",
+    "DistilBERT has 12 attention blocks + 12 FFN blocks = 24 fusions per forward pass eligible for this kernel.",
+    "Pattern: --ln-add-on-pe + --layernorm-seq-len N enables the fold parser + emits per-step kernels; the v1.65 Day 11 path now sits next to --fused-mlp-on-pe + --layernorm-on-pe + --gelu-on-pe as a composable transformer-block optimization knob."
+  ],
+
+  "_caveats": [
+    "On-PE cycle delta vs LN-alone is small (+66 cyc @ D=128, mostly the extra @faddh body). The real win is eliminating host launch overhead — that delta is wall-time, not cycle-time, and needs a v1.65 Day 8 style measurement to quantify rigorously.",
+    "fp16 only (no f32 sibling). Same rationale as v1.65 Day 10 GELU: the f32 LayerNorm kernel can be reached via separate Add + LN, while the fused win is only meaningful when paired with the fp16 pipeline.",
+    "Pattern detector requires Add output to have exactly one consumer (the LN). Pre-norm style (LN(x) -> sublayer -> Add) doesn't fold under this detector — that's a different fusion target.",
+    "Wiring is structural — end-to-end emit+compile+simfab smoke on an emit_cnn-generated FusedLnAdd build dir is gated behind the simfab pytest marker (slow path). The kernel itself was measured directly via experiments/ln_add_f16_smoke/."
+  ],
+
+  "_next": [
+    "v1.65 Day 11.5: wall-time measurement of fused vs unfused LN+Add via persistent driver pool (mirrors Day 8 fused-MLP measurement).",
+    "Day 12-13: Gather on-PE.",
+    "Day 14-15: cbfloat16 migration."
+  ],
+
+  "_repro_kernel": "WSL: bash experiments/ln_add_f16_smoke/compile_wsl.sh && cd /tmp/d11_lnadd && cs_python run_smoke.py --N 4 --D 128 --bindir out --out-json /tmp/result.json",
+  "_repro_baseline": "WSL: bash experiments/ln_add_f16_smoke/baseline_ln_wsl.sh",
+  "_repro_wiring_tests": "cd project1 && python -m pytest tests/test_v165_day11_ln_add_wiring.py -v"
+}

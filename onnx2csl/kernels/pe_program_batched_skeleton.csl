@@ -1,0 +1,33 @@
+// pe_program_batched_skeleton.csl — Day 1 skeleton for wafer-parallel.
+// v1.70 Day 1.
+//
+// Each PE writes its slice_id and pe_in_slice into a per-PE output
+// buffer. The host reads back B*P u16 values; if every cell shows the
+// expected (slice_id, pe_in_slice) pair, the layout's per-PE
+// parameterization is working correctly. That's enough Day-1
+// validation to prove B independent slices coexist in one launch.
+//
+// Day 2 replaces this body with a real forward pass.
+
+param memcpy_params;
+param width:        u16;
+param slice_id:     u16;   // 0..batch_size-1 (= Py)
+param pe_in_slice:  u16;   // 0..width-1 (= Px)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+// 2-element output: [slice_id, pe_in_slice]. Length 2 keeps it even
+// for any future u32-paired transfer; for u16 it's just 2 words.
+var Y: [2]u16 = @zeros([2]u16);
+var Y_ptr: [*]u16 = &Y;
+
+fn main() void {
+  Y[0] = slice_id;
+  Y[1] = pe_in_slice;
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(Y_ptr, "Y");
+  @export_symbol(main);
+}

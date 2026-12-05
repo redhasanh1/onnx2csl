@@ -1,0 +1,23 @@
+pytorch2.11.0:Ï
+‘
+input
+	dw.weight
+dw.biasoutput/dw/Conv"Conv*
+	dilations@@ *
+group *
+kernel_shape@@ *
+pads@@@@ *
+strides@@ 
+main_graph*¸B	dw.weightJ €#»*7>dwŒ¾V3{¾Nw¾ä·=ÀiØ»ßQ‡>Tò¼d¤´=OÎ½L0†½Ð£¾b¾›´¾ NJ<êð>ÊÎL>fgg¾S£¾Ìô÷=5¸>0~Œ½zl>¨\½¸x=Ýˆš>ŠRž¾ÞáV¾ÖÓ¬½>¾Åt“>Î>]¾€ ¾#xn¾úÖŸ¾@G¾i´’>(O>Vo%>0œ<øþ.¾Xþf=¿YŸ¾Î¢v¾³÷/¾2\W>Š!H>0a¾àE¼ªMZ>Wª©>x>`r8=þÛd>VúH¾øk~=žQ„¾Ë’l¾ÃS0¾²q>PE	>Ž0J¾=Î=êa;>(T,½ …P<T-ž=VÁS>…ß£>…ƒ¾<-ú½*/Bdw.biasJ º%>ág>ñƒ”>Á––>PÜ‡=¦h”¾p3û<;ŠU¾Z
+input
+
+
+
+
+b 
+output
+
+
+
+
+B

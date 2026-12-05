@@ -1,0 +1,81 @@
+// sink.csl — PE (1,0). Receives 4 wavelets on Ca (from west) and 4 on Cb
+// (from east). Stores them at x[0..4] and x[4..8] respectively. After both
+// streams complete, streams x[8] to host via D2H.
+
+param memcpy_params;
+param Ca: color;
+param Cb: color;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const recv_a_iq: input_queue = @get_input_queue(2);
+const recv_b_iq: input_queue = @get_input_queue(3);
+const d2h_oq:    output_queue = @get_output_queue(4);
+
+const recv_a_task_id: data_task_id =
+  if      (@is_arch("wse2")) @get_data_task_id(Ca)
+  else if (@is_arch("wse3")) @get_data_task_id(recv_a_iq);
+
+const recv_b_task_id: data_task_id =
+  if      (@is_arch("wse2")) @get_data_task_id(Cb)
+  else if (@is_arch("wse3")) @get_data_task_id(recv_b_iq);
+
+const send_task_id: local_task_id = @get_local_task_id(8);
+
+var x = @zeros([8]f32);
+const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = 8 });
+
+const d2h_dsd = @get_dsd(fabout_dsd,
+  if (@is_arch("wse3")) .{
+    .extent = 8,
+    .output_queue = d2h_oq,
+  } else .{
+    .fabric_color = @get_color(@bitcast(u16, sys_mod.MEMCPYD2H_1)),
+    .extent = 8,
+    .output_queue = d2h_oq,
+  });
+
+var num_a: i16 = 0;
+var num_b: i16 = 0;
+
+fn maybe_send() void {
+  if (num_a == 4) {
+    if (num_b == 4) {
+      @activate(send_task_id);
+    }
+  }
+}
+
+task recv_a_task(val: f32) void {
+  x[num_a] = val;
+  num_a += 1;
+  maybe_send();
+}
+
+task recv_b_task(val: f32) void {
+  x[4 + num_b] = val;
+  num_b += 1;
+  maybe_send();
+}
+
+task send_task() void {
+  @fmovs(d2h_dsd, x_dsd, .{ .async = true });
+}
+
+comptime {
+  @bind_data_task(recv_a_task, recv_a_task_id);
+  @bind_data_task(recv_b_task, recv_b_task_id);
+  @bind_local_task(send_task, send_task_id);
+
+  @set_local_color_config(Ca, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP }}});
+  @set_local_color_config(Cb, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP }}});
+
+  @initialize_queue(recv_a_iq, .{ .color = Ca });
+  @initialize_queue(recv_b_iq, .{ .color = Cb });
+  @initialize_queue(d2h_oq,
+    if (@is_arch("wse3"))
+      .{ .color = @get_color(@bitcast(u16, sys_mod.MEMCPYD2H_1)) }
+    else
+      .{}
+  );
+}

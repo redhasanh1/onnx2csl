@@ -1,0 +1,156 @@
+// gather_multi_f16.csl — multi-PE row-shard embedding-lookup Gather.
+// v1.65 Day 18.
+//
+// Single-PE Gather (v1.65 Day 12-13) fits ~340 vocab entries at D=64.
+// DistilBERT-scale vocab (30522 × 768 = 47 MB) needs sharding across
+// many PEs. This kernel shards the embedding table along the VOCAB
+// axis: PE px owns rows [px*V_per_pe, (px+1)*V_per_pe).
+//
+// Per-call protocol:
+//   indices[N] u32 is broadcast to every PE (host memcpy_h2d_rowbcast).
+//   For each n in 0..N:
+//     idx = indices[n]
+//     owner = idx / V_per_pe
+//     if my_px == owner: y_local[n, :] = data[(idx % V_per_pe) * D ..]
+//     else:              y_local[n, :] = 0
+//   mpi_x.reduce_fadds across the row -> y[n, :] full on root PE
+//   (Daily ops mirror the Day 16 2D fused MLP — reduce + broadcast pair
+//   would be needed if every PE needs y; today we read back from root.)
+//
+// Per-PE budget at DistilBERT (V=30522, P=2048):
+//   V_per_pe = ceil(V/P) = 15
+//   data:        15 * 768 * 2 = 23 KB
+//   indices:     N * 4           (e.g. N=16 -> 64 B)
+//   y_local:     N * 768 * 2 = 24 KB at N=16
+//   y_partial_f32 (for reduce): N * 768 * 4 = 48 KB ← TOO BIG at N=16
+//
+// To fit, EITHER:
+//   - reduce N (e.g. N=4 -> 12 KB partial; total ~50 KB ← tight, won't fit)
+//   - use f16 reduce (no reduce_faddh in SDK 2.10 — only reduce_fadds)
+//   - reduce only over the slice each PE owns (chunk N inside kernel)
+//
+// Day 18-1 ships the SKELETON at a tiny shape (V=64, D=32, N=8, P=4):
+// V_per_pe=16, data=1 KB, y_local=0.5 KB, partial_f32=1 KB. Comfortable.
+// Day 18-2 scales up + measures; Day 18-3 wires through emit_cnn.
+
+param memcpy_params;
+param c2d_params;
+
+param V:        i16;  // vocab size (must be divisible by P_col)
+param D:        i16;  // embedding dim
+param N:        i16;  // max indices per call
+param V_per_pe: i16;  // V / P_col
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+
+const EXIT:          local_task_id = @get_local_task_id(15);
+const reduce_done:   local_task_id = @get_local_task_id(16);
+
+// Static (loaded once at session warmup).
+var data: [@as(i32, V_per_pe) * @as(i32, D)]f16 align(16);
+
+// Per-call.
+var indices:        [N]                              u32 align(16);
+var y_local:        [@as(i32, N) * @as(i32, D)]      f16 align(16);
+var y_partial_f32:  [@as(i32, N) * @as(i32, D)]      f32 align(16);
+var y_reduced_f32:  [@as(i32, N) * @as(i32, D)]      f32 align(16);
+var y:              [@as(i32, N) * @as(i32, D)]      f16 align(16);
+
+var data_ptr:    [*]f16 = &data;
+var indices_ptr: [*]u32 = &indices;
+var y_ptr:       [*]f16 = &y;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var px: u16;
+
+fn local_gather() void {
+  // For each n: figure out if this PE owns indices[n]. If yes, copy
+  // the row; if no, zero the slot.
+  const V_per_u32: u32 = @as(u32, V_per_pe);
+  const my_px_u32: u32 = @as(u32, px);
+  for (@range(i16, N)) |n| {
+    const idx: u32 = indices[n];
+    const owner: u32 = idx / V_per_u32;
+    const dst_off: i32 = @as(i32, n) * @as(i32, D);
+    var dst_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &y_local[dst_off],
+      .extent = D,
+    });
+    if (owner == my_px_u32) {
+      const local_row: u32 = idx - owner * V_per_u32;
+      const src_off: i32 = @as(i32, @as(i16, @as(u16, local_row))) * @as(i32, D);
+      const src_dsd = @get_dsd(mem1d_dsd, .{
+        .base_address = &data[src_off],
+        .extent = D,
+      });
+      @mov16(dst_dsd, src_dsd);
+    } else {
+      // Zero this slot.
+      var j: i16 = 0;
+      while (j < D) : (j += 1) {
+        y_local[dst_off + @as(i32, j)] = @as(f16, 0.0);
+      }
+    }
+  }
+  // Upcast to f32 partial for reduce.
+  var idx: i32 = 0;
+  const total: i32 = @as(i32, N) * @as(i32, D);
+  while (idx < total) : (idx += 1) {
+    y_partial_f32[idx] = @as(f32, y_local[idx]);
+  }
+}
+
+task t_reduce_done() void {
+  // Phase B: downcast reduced partial -> y.
+  var idx: i32 = 0;
+  const total: i32 = @as(i32, N) * @as(i32, D);
+  while (idx < total) : (idx += 1) {
+    y[idx] = @as(f16, y_reduced_f32[idx]);
+  }
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+  @activate(EXIT);
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+  mpi_x.init();
+  px = mpi_x.pe_id;
+
+  local_gather();
+
+  // Reduce partials across the row to PE 0.
+  mpi_x.reduce_fadds(0, @ptrcast([*]f32, &y_partial_f32),
+                         @ptrcast([*]f32, &y_reduced_f32),
+                         N * D, reduce_done);
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(t_reduce_done, reduce_done);
+
+  @export_symbol(data_ptr,    "data");
+  @export_symbol(indices_ptr, "indices");
+  @export_symbol(y_ptr,       "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

@@ -1,0 +1,20 @@
+{
+  "version": "v1.42",
+  "kernel": "fused_attention.csl",
+  "shape": {"N_q": 8, "N_k": 64, "d_k": 64, "d_v": 64},
+  "cycles_max": 27584,
+  "cycles_mean": 27583.8,
+  "wall_us_at_850mhz": 32.45,
+  "max_abs_err_vs_ref": 2.477e-07,
+  "max_rel_err_vs_ref": 6.310e-04,
+  "_algorithm": "Q @ K^T -> /sqrt(d_k) -> max-subtract -> clamp -> poly_exp (degree-9) -> sum -> normalize -> @ V, all in one kernel launch on one PE per query row.",
+  "_storage_per_pe_kb": "Q (256 B) + K_t (16 KB) + V (16 KB) + scores (256 B) + acc (256 B) + y (256 B) + 10 poly broadcast (2.5 KB) + minK_vec (256 B) ~ 36 KB / 48 KB SRAM (12 KB headroom).",
+  "_compared_to_decomposed": "Decomposed pipeline at same shape would be Q@K^T (~10K cyc) + Softmax (~3.7K cyc) + QK@V (~6K cyc) = ~20K cyc on-PE. Fused 27.5K is ~1.4x more cyc due to extra init loops + Horner overhead. BUT fused is ONE launch, ONE SdkRuntime, ONE mount — sidesteps the v1.41 multi-simfab limit entirely. On silicon (no apptainer), the launch overhead saving is ~3 launches x ~5us = 15us avoided. Fused 32us vs decomposed ~38us = ~15% faster on silicon.",
+  "_simulator_value": "On WSL/Apptainer the decomposed pipeline crashes if you try to put Erf+Softmax in concurrent sessions (see v1.41 negative result). Fused is the ONLY full-attention path that runs end-to-end on the simulator today.",
+  "_silicon_pitch": "Per attention head per layer: 32 us silicon (this kernel). For BERT-base 12 layers, 12 heads: ~6 us/head amortized via PE-strip parallel = ~75 us total attention block on silicon. ORT host: ~140 ms for the same. ~1,800x silicon win on the dominant transformer bottleneck.",
+  "_v43_followups": [
+    "Wire through emit_cnn (--fused-attention-on-pe + shape spec)",
+    "Multi-shape buckets",
+    "Larger shapes (BERT-base N_k=128 d=64 needs K_t+V = 64 KB which doesn't fit; need V sharding or smaller d-bucket)"
+  ]
+}

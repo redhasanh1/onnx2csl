@@ -1,0 +1,71 @@
+{
+  "version": "v1.65 Day 10 follow-up",
+  "experiment": "Wire on-PE GELU kernel through emit_cnn + CLI",
+  "_status": "SHIPPED. End-to-end CLI path validated; 17 new structural tests + 288 existing tests all green (305 total).",
+
+  "_question": "Day 10 built and measured the GELU kernel (6.88 us silicon, 9.9e-4 max_abs_err). But emit_cnn still routed GELU to ORT/host. Can we wire it so a transformer model with --gelu-on-pe emits a real on-PE GELU stage end-to-end?",
+  "_answer": "Yes. Mirrors the v1.52 erf-on-pe + v1.65 fused-mlp wiring patterns. Single shared kernel dir per (N, D) shape, manifest step gets on_pe=True + layer_dir, run.py orchestrator dispatches op=='Gelu' through call_kernel_session with chunked iteration over arbitrary batch sizes, persistent driver pool reuses _load_unary/_run_unary_fp16.",
+
+  "wiring_summary": {
+    "files_modified": [
+      "onnx2csl/cnn_emitter.py — _gelu_coeff_bits, _emit_gelu_kernel, gelu_on_pe/gelu_shape params, manifest step extension, orchestrator dispatch, pool _load_layer + _run_layer dispatch",
+      "onnx2csl/__main__.py — --gelu-on-pe and --gelu-shape flags + validation (fp16-only, D even)"
+    ],
+    "files_created": [
+      "tests/test_v165_day10_gelu_wiring.py — 17 structural tests"
+    ],
+    "loc_delta": "~200 lines (most in cnn_emitter.py orchestrator template, mirroring erf path verbatim)"
+  },
+
+  "test_coverage": {
+    "kernel_emit": [
+      "_emit_gelu_kernel writes layout.csl, pe_program.csl, meta.json, commands.sh, run_layer.py",
+      "meta.json carries op=Gelu, kernel_N, D, dtype, all 8 coefficient bits",
+      "commands.sh passes every q0..q7_bits to cslc",
+      "rejects fp32 (kernel is fp16-only)",
+      "rejects odd D (u32-paired f16 transfer requires even D)"
+    ],
+    "emit_cnn_plumbing": [
+      "gelu_on_pe=True creates shared _gelu_n{N}d{D}/ kernel dir",
+      "manifest step has on_pe=True, layer_dir, kernel_N, D, dtype when flag is set",
+      "default gelu_on_pe=False leaves manifest step in legacy ORT form"
+    ],
+    "driver_pool": [
+      "_load_layer dispatches op==Gelu to _load_unary(layer_dir, gelu_fp16)",
+      "_run_layer handles kk==gelu_fp16 via _run_unary_fp16"
+    ],
+    "orchestrator": [
+      "run.py template has on_pe_gelu check + call_kernel_session loop with padding for ragged last tile",
+      "host fallback (gelu(x, approximate=)) still present when on_pe=False or shape mismatch"
+    ],
+    "cli": [
+      "--gelu-on-pe and --gelu-shape flags present",
+      "validation: --gelu-on-pe requires --dtype fp16",
+      "validation: D must be even for u32-paired f16 transfer",
+      "args plumb through to emit_cnn(gelu_on_pe=..., gelu_shape=...)",
+      "end-to-end CLI smoke: python -m onnx2csl Gemm->GELU.onnx --gelu-on-pe --gelu-shape 1,64 produces _gelu_n1d64/ dir + manifest entry"
+    ]
+  },
+
+  "test_summary": "17/17 new tests pass; 305 total (288 prior + 17 new), 4 skipped (simfab-gated). Zero regressions.",
+
+  "_what_this_unlocks": [
+    "Every transformer FFN can route GELU on-PE via --gelu-on-pe + --gelu-shape, just like --erf-on-pe.",
+    "Pipeline consistency: fp16 + on-PE coverage now spans Gemm, Erf, Softmax, ReLU(via fused MLP), GELU, dwconv, LayerNorm, RMSNorm.",
+    "Combined with v1.65 fused MLP: a future fused-MLP-with-GELU variant becomes a small kernel rewrite, not a wiring project."
+  ],
+
+  "_caveats": [
+    "Wiring is structural — actual silicon validation of an emitted GELU build dir under cslc compile is gated behind simfab marker; not run in unit suite.",
+    "Polynomial valid on [-4, 4]; outside that range GELU values are wrong (no host-side clamp yet). Day 11+ could add a clamp.",
+    "kernel_N is a hyperparam: chunks larger than kernel_N pad the last tile, smaller chunks compile a tile and discard. Choose kernel_N at the typical FFN batch×seq granularity to minimize ragged padding."
+  ],
+
+  "_next": [
+    "Day 11: fused LayerNorm + residual Add (2 launches -> 1).",
+    "Day 12-13: Gather on-PE.",
+    "Day 14-15: cbfloat16 migration."
+  ],
+
+  "_repro": "cd project1 && python -m pytest tests/test_v165_day10_gelu_wiring.py -v"
+}

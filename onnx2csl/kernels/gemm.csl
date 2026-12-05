@@ -1,0 +1,102 @@
+// pe_program.csl — emitted by onnx2csl for a single Gemm layer.
+//
+// v0.6 design: each PE in a 1xwidth array owns M_per_pe rows of W
+// (column-major within the shard for contiguous-stride DSD access).
+// Each PE has the full input vector x (broadcast by the host via
+// memcpy_h2d_rowbcast), its slice of bias b, and computes its slice
+// of y = W_local @ x + b_local independently. No cross-PE
+// communication during compute; the host gathers y_per_pe via
+// memcpy_d2h and concatenates.
+//
+// W and b are staged ONCE per SdkRuntime session (persistent weights),
+// then main() runs many times — one per inference. W_col_dsd and y are
+// reset at the top of every main() so multi-launch sessions don't carry
+// stale state across calls.
+
+param memcpy_params;
+
+// i16 (not u16) so the DSD index expression `i*K` type-checks.
+param M_per_pe: i16;
+param K: i16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+// v1.16 always-on profiler: read the per-PE timestamp counter (TSC)
+// at start and end of main(). The host can choose to ignore the
+// resulting buffers (existing run_layer.py works unchanged) or
+// memcpy_d2h them to compute per-PE cycle counts. Overhead is a few
+// cycles per call, negligible vs the GEMV body.
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Per-PE storage for this PE's row shard, stored COLUMN-MAJOR:
+//   W[col * M_per_pe + row] = original W[(p*M_per_pe) + row, col]
+//
+// Column-major lets us read each W column with a contiguous DSD (stride
+// implicitly 1) and advance the start by M_per_pe between iterations.
+// A row-major layout would need stride = K, which on this SDK version
+// generates a CFG-register read that the WSE-2 hardware monitor rejects
+// for K >= 128 (FATAL P4.1: Reading CFG[7e48] (SRC0_DSR) not allowed
+// for SRC1). The host driver transposes each PE's shard before staging
+// it via memcpy_h2d.
+var W: [@as(i32, M_per_pe) * @as(i32, K)]f32;
+var b: [M_per_pe]f32;
+var x: [K]f32;
+var y = @zeros([M_per_pe]f32);
+
+var W_ptr: [*]f32 = &W;
+var b_ptr: [*]f32 = &b;
+var x_ptr: [*]f32 = &x;
+var y_ptr: [*]f32 = &y;
+
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = M_per_pe });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = M_per_pe });
+
+// y_local = W_local @ x + b_local.
+//
+// Both W_col_dsd and y are session-state that need resetting on every call,
+// because persistent-weights mode runs main() many times in one SdkRuntime
+// session (W and b stay staged, only x and y churn). Without the resets:
+//   * W_col_dsd would carry its M_per_pe*K offset past the end of W on the
+//     2nd call (SRC1 invalid-address FATAL on the simulator)
+//   * y would still hold the previous result; @fmacs accumulates instead of
+//     starting from zero, doubling/tripling the output
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Reset W column pointer to column 0.
+  var W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M_per_pe });
+
+  // Zero y in place via an fmovs from a zero-initialized DSD trick: assign
+  // y[i] = 0 for i in 0..M_per_pe via a scalar loop. Cheap (M_per_pe
+  // iterations, M_per_pe is small after sharding).
+  var i: i16 = 0;
+  while (i < M_per_pe) : (i += 1) {
+    y[i] = 0.0;
+  }
+
+  for (@range(i16, K)) |k| {
+    @fmacs(y_dsd, y_dsd, W_col_dsd, x[k]);
+    W_col_dsd = @increment_dsd_offset(W_col_dsd, M_per_pe, f32);
+  }
+  @fadds(y_dsd, y_dsd, b_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W_ptr, "W");
+  @export_symbol(b_ptr, "b");
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

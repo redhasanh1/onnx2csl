@@ -1,0 +1,94 @@
+// rmsnorm.csl — on-PE RMSNormalization (v1.28).
+//
+// LLaMA-family RMSNorm. Each PE handles ONE token from the [seq_len, D]
+// activation. The math is per-token, no cross-PE communication:
+//
+//     rms_sq = sum(x^2) / D
+//     y[i]   = x[i] / sqrt(rms_sq + eps) * gamma[i]
+//
+// Compared to LayerNorm: no mean subtraction, no beta. ~half the DSD
+// ops per call (4 vs 8), expected ~half the cycles per PE.
+//
+// Layout (`rmsnorm_layout.csl`): 1xN strip, one PE per token.
+//
+// Storage per PE: x[D], gamma[D], y[D], scratch[D], scaled_gamma[D]
+//   For D=576 (SmolLM-135M) that's 5*576*4 = 11.5 KB. For D=768 (BERT-
+//   scale) it's 5*768*4 = 15 KB. Well under the 48 KB SRAM budget.
+
+param memcpy_params;
+
+param D: i16;        // d_model (per-token feature size)
+param eps_bits: u32; // f32 epsilon as a u32 bit pattern (passed via cslc --params)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+// v1.16 always-on profiler (same pattern as LayerNorm).
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var x:            [D]f32;
+var gamma:        [D]f32;
+var y:            [D]f32;
+var scratch:      [D]f32;  // x*x for variance reduction; later x*scaled_gamma
+var scaled_gamma: [D]f32;  // gamma * denom
+
+var x_ptr:     [*]f32 = &x;
+var gamma_ptr: [*]f32 = &gamma;
+var y_ptr:     [*]f32 = &y;
+
+const inv_D: f32 = 1.0 / @as(f32, D);
+const eps:   f32 = @bitcast(f32, eps_bits);
+
+const x_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &x,            .extent = D });
+const y_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &y,            .extent = D });
+const gamma_dsd        = @get_dsd(mem1d_dsd, .{ .base_address = &gamma,        .extent = D });
+const scratch_dsd      = @get_dsd(mem1d_dsd, .{ .base_address = &scratch,      .extent = D });
+const scaled_gamma_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scaled_gamma, .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // RMSNorm: y = x / sqrt(mean(x^2) + eps) * gamma
+  //        = x * (gamma * invsqrt(sum(x^2)/D + eps))
+  //        = x * scaled_gamma
+  //
+  // Four DSD ops total: x*x elementwise, sum reduction, gamma*scalar,
+  // x*scaled_gamma. Half of LayerNorm's eight; no mean subtraction,
+  // no beta vector to maintain.
+
+  // Step 1: scratch = x * x  (elementwise vector multiply)
+  @fmuls(scratch_dsd, x_dsd, x_dsd);
+
+  // Step 2: sum(x^2) reduction
+  var sum_xx: f32 = 0.0;
+  @fadds(&sum_xx, sum_xx, scratch_dsd);
+  const e_xx: f32 = sum_xx * inv_D;
+
+  // Step 3: denom = invsqrt(e_xx + eps)
+  const denom: f32 = math.invsqrt_f32(e_xx + eps);
+
+  // Step 4: scaled_gamma = gamma * denom  (DSD * scalar)
+  @fmuls(scaled_gamma_dsd, gamma_dsd, denom);
+
+  // Step 5: y = x * scaled_gamma  (elementwise)
+  @fmuls(y_dsd, x_dsd, scaled_gamma_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr,     "x");
+  @export_symbol(gamma_ptr, "gamma");
+  @export_symbol(y_ptr,     "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

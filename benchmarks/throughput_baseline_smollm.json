@@ -1,0 +1,31 @@
+{
+  "build": "build_smollm",
+  "onnx": "public_models/smollm_simp.onnx",
+  "batches": [
+    1
+  ],
+  "n_runs": 3,
+  "results": [
+    {
+      "batch": 1,
+      "transpiler_median_s": 0.589767900062725,
+      "transpiler_per_inference_s": 0.589767900062725,
+      "transpiler_inferences_per_s": 1.6955822788823276,
+      "transpiler_wall_s_each_run": [
+        0.7788169999839738,
+        0.5487929999362677,
+        0.589767900062725
+      ],
+      "ort_median_s": 0.028319800039753318,
+      "ort_per_inference_s": 0.028319800039753318,
+      "ort_inferences_per_s": 35.31098378506456,
+      "transpiler_over_ort_ratio": 20.825284756066456,
+      "ort_wall_s_each_run": [
+        0.02938610001001507,
+        0.028319800039753318,
+        0.027406200068071485
+      ]
+    }
+  ],
+  "_note": "Both columns are CPU host work. Transpiler is the onnx2csl host-only numpy path; ORT is CPU provider with all graph optimizations. Neither involves Cerebras silicon or simulator. This baseline anchors lever 5 ('eliminating CPU dispatch') in docs/inference-architecture-cerebras-vs-cuda.md \u2014 it shows how much CPU dispatch overhead exists today on the transpiler stack, which is what gets eliminated when the same graph runs on-PE."
+}

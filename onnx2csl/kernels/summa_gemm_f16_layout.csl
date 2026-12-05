@@ -1,0 +1,44 @@
+// summa_gemm_f16_layout.csl — P x P PE grid, FP16 SUMMA. v1.60.
+
+param P: u16;
+param Mt: u16;
+param Kt: u16;
+param Nt: u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = P,
+  .height = P
+});
+
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(P, P);
+
+  var Px: u16 = 0;
+  while (Px < P) : (Px += 1) {
+    var Py: u16 = 0;
+    const memcpy_params = memcpy.get_params(Px);
+    while (Py < P) : (Py += 1) {
+      const c2d_params = c2d.get_params(Px, Py, .{
+        .x_colors      = .{ @get_color(0),         @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+        .y_colors      = .{ @get_color(4),         @get_color(5) },
+        .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+      });
+      @set_tile_code(Px, Py, "pe_program.csl", .{
+        .memcpy_params = memcpy_params,
+        .c2d_params = c2d_params,
+        .Mt = Mt, .Kt = Kt, .Nt = Nt,
+      });
+    }
+  }
+
+  // f16 host I/O exports (vs [*]f32 in summa_gemm_layout.csl).
+  @export_name("A", [*]f16, true);
+  @export_name("B", [*]f16, true);
+  @export_name("C", [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

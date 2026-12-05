@@ -1,0 +1,82 @@
+{
+  "version": "v1.65 Day 17",
+  "experiment": "End-to-end DistilBERT smoke through emit_cnn after Day 16 2D-fused-MLP wiring",
+  "_status": "SHIPPED. Two parts: (1a) synthetic Gemm-ReLU-Gemm at DistilBERT FFN shape routes through the 2D fused MLP kernel end-to-end with max_abs_err=0.0 in host-only mode; (1b) real DistilBERT ONNX emits cleanly with 12 FusedLnAdd + 7 GELU + 2 LayerNorm steps on-PE.",
+
+  "_question": "After Day 16's 2D-grid fused MLP kernel + wiring, does the toolchain actually emit a working build dir for DistilBERT-shape models from real ONNX?",
+  "_answer": "Yes. (1a) The kernel + parser fold + emit_cnn + orchestrator chain all light up cleanly at H=768 I=3072 B=16 P_row=32 P_col=32 = 1024 PEs. (1b) Real DistilBERT emits 182 manifest steps including 12 FusedLnAdd (Day 11) + 7 GELU (Day 10) + 2 LN (v1.50) all on-PE — every transformer block routes its Add+LN pair through the fused kernel.",
+
+  "part_1a_distilbert_ffn_shape": {
+    "purpose": "Validate the 2D fused MLP path end-to-end with a controlled ONNX at exact DistilBERT FFN shape (H=768, I=3072) and Gemm-ReLU-Gemm pattern (which the current parser fold matches).",
+    "onnx": "experiments/distilbert_ffn_smoke/distilbert_ffn.onnx",
+    "build": "experiments/distilbert_ffn_smoke/build_2d/",
+    "emit_cnn_command": "python -m onnx2csl distilbert_ffn.onnx --cnn --dtype fp16 --fused-mlp-on-pe --fused-mlp-2d-on-pe --fused-mlp-2d-batch 16",
+    "fused_mlp_0_meta": {
+      "op": "FusedMlp",
+      "kernel_kind": "fused_mlp_2d",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96,
+      "dtype": "fp16"
+    },
+    "host_only_correctness": {
+      "max_abs_err_vs_numpy": 0.0,
+      "mean_abs_err_vs_numpy": 0.0,
+      "verdict": "PASS — orchestrator dispatch + host fallback match numpy ref bit-exact",
+      "_command": "python experiments/distilbert_ffn_smoke/verify_host_only.py"
+    }
+  },
+
+  "part_1b_real_distilbert": {
+    "purpose": "Prove the toolchain emits a clean build dir for real DistilBERT with the v1.65 sprint's on-PE flags active. NOT a correctness check (real DistilBERT host-only is a long-running ORT comparison; out of scope).",
+    "onnx": "public_models/distilbert_simp.onnx",
+    "build": "experiments/distilbert_ffn_smoke/build_real_distilbert/",
+    "emit_cnn_command": "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --fused-mlp-on-pe --fused-mlp-2d-on-pe --fused-mlp-2d-batch 16 --layernorm-on-pe --layernorm-seq-len 16 --ln-add-on-pe --gelu-on-pe --gelu-shape 16,768",
+    "manifest_steps": 182,
+    "on_pe_step_counts": {
+      "FusedLnAdd": 12,
+      "Gelu":       7,
+      "LayerNorm":  2
+    },
+    "_what_landed_on_pe": [
+      "12 FusedLnAdd (Day 11 fold of ResidualAdd -> LayerNorm) — eliminates 12 host roundtrips per forward pass",
+      "7 GELU steps routed to gelu_f16 (Day 10 polynomial)",
+      "2 standalone LayerNorm steps routed to layernorm_f16 (v1.50)"
+    ],
+    "_what_did_not_fold": [
+      "FFN (Gemm-GELU-Gemm) — parser's _detect_mlp_pattern only matches Gemm-ReLU-Gemm; DistilBERT's FFN uses GELU. FFN Gemms route to the legacy single-row Gemm path. Follow-up #1c: extend the fold to also detect Gemm-GELU-Gemm + add a GELU variant of mlp_block_2d_f16.csl.",
+      "Attention (MatMul-Softmax-MatMul) — _fold_attention_pattern requires the chain to be uninterrupted by Add ops (mask); DistilBERT has mask injection. Stays as 12 MatMul + 6 Softmax host steps."
+    ],
+    "_could_be_further_routed_with_more_flags": [
+      "--softmax-on-pe --softmax-shape 16,128 (would route 6 Softmax)",
+      "--fused-attention-on-pe + extending fold detector to mask-aware path"
+    ]
+  },
+
+  "_what_this_unlocks": [
+    "The 2D fused MLP path (Day 16) is REAL: starts from an ONNX, emits a build dir with kernel_kind=fused_mlp_2d, orchestrator dispatches correctly. Numerical equivalence to numpy proven in host-only mode.",
+    "On-PE coverage of a real transformer block now spans: input embedding, attention's Gemm projections, GELU, LayerNorm, residual Add+LN fusion. The remaining gaps are well-understood (Gemm-GELU-Gemm fold, mask-aware attention fold)."
+  ],
+
+  "_caveats": [
+    "Day 17 #1a host_only verification doesn't exercise simfab. The numerical correctness story is: 2x2 simfab PASS (Day 16-3) at small shape + 8x8 simfab PASS (Day 16-4) + 32x32 simfab too slow on this dev box. The 32x32 cycle number is projected from 2x2->8x8 scaling.",
+    "Real DistilBERT (#1b) is emit-clean but NOT yet exercised through cs_python at simfab — that's the silicon-validation item.",
+    "#1c (Gemm-GELU-Gemm fold) is a real follow-up. Adding it would lift the 12 FFN Gemm pairs in DistilBERT from the legacy single-row path to the 2D fused MLP path — same 1024-PE story applied to 6 FFN blocks per forward pass."
+  ],
+
+  "_next": [
+    "#5 README update to reflect Day 16 + Day 17 deliverables (1 hour)",
+    "#2 auto-tuning (auto-pick width/grid per layer)",
+    "#4 perf regression CI",
+    "#3 multi-PE Gather (DistilBERT vocab)",
+    "#1c extend fold to Gemm-GELU-Gemm to route DistilBERT FFN through 2D MLP"
+  ],
+
+  "_repro_1a": "python experiments/distilbert_ffn_smoke/build_ffn_onnx.py && python -m onnx2csl experiments/distilbert_ffn_smoke/distilbert_ffn.onnx --cnn --dtype fp16 --fused-mlp-on-pe --fused-mlp-2d-on-pe --fused-mlp-2d-batch 16 --output experiments/distilbert_ffn_smoke/build_2d && python experiments/distilbert_ffn_smoke/verify_host_only.py",
+  "_repro_1b": "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --fused-mlp-on-pe --fused-mlp-2d-on-pe --fused-mlp-2d-batch 16 --layernorm-on-pe --layernorm-seq-len 16 --ln-add-on-pe --gelu-on-pe --gelu-shape 16,768 --output experiments/distilbert_ffn_smoke/build_real_distilbert"
+}

@@ -1,0 +1,124 @@
+{
+  "version": "v1.65 Day 12-13",
+  "experiment": "On-PE embedding-lookup Gather kernel + emit_cnn wiring",
+  "_status": "SHIPPED. Kernel measured bit-exact on simfab (max_abs_err=0.0); full wiring through emit_cnn + driver pool + CLI; 20 new structural tests + 323 prior = 343 total green, zero regressions.",
+
+  "_question": "Transformer input embeddings (the first op in every BERT/GPT/ViT inference) currently do `data[indices]` on the host via numpy take. The table is huge (DistilBERT: 30k*768*4 = 94 MB f32) and gets re-transferred every inference. Can we keep it resident on the device?",
+  "_answer": "Yes, for shapes that fit single-PE SRAM. Single-PE kernel stages the embedding table once at session-load time; per-call payload is just [N] u32 indices + [N, D] f16 output. Bit-exact vs numpy data[indices] (kernel is pure indexed @mov16, no arithmetic). For DistilBERT-scale vocabularies the table doesn't fit one PE; emit_cnn's budget guard auto-skips the fold so the host fallback still runs. Multi-PE row-shard variant is future work.",
+
+  "kernel": {
+    "files": [
+      "onnx2csl/kernels/gather_f16.csl",
+      "onnx2csl/kernels/gather_f16_layout.csl"
+    ],
+    "algorithm": [
+      "for n in 0..N:",
+      "  idx     = indices[n]              # runtime u32 token id",
+      "  src_off = idx * D                 # row start in flat data",
+      "  dst_off = n   * D",
+      "  @mov16(y[dst_off:dst_off+D], data[src_off:src_off+D])"
+    ],
+    "_uses_dynamic_base_dsd": "@get_dsd with runtime base_address — same pattern as gemm_batched_fp16.csl. The DSD walk over D elements at f16 throughput (4/cyc) is what gives the kernel its ~D/4 cycle cost per row.",
+    "storage_budget_bytes": "2*V*D + 2*N*D + 4*N (the +tsc + code overhead ~ 8 KB)",
+    "single_pe_max_budget_bytes": 40960,
+    "io_protocol": "data[V*D] f16 staged once at load via memcpy_h2d; indices[N] u32 per-call; y[N*D] f16 per-call"
+  },
+
+  "measured_simfab": [
+    {
+      "shape": "V=128, D=64, N=16",
+      "storage_bytes": 18560,
+      "cycles": 798,
+      "silicon_us": 0.94,
+      "max_abs_err": 0.0,
+      "bit_exact": true
+    },
+    {
+      "shape": "V=256, D=64, N=32",
+      "storage_bytes": 36992,
+      "cycles": 1582,
+      "silicon_us": 1.86,
+      "max_abs_err": 0.0,
+      "bit_exact": true
+    }
+  ],
+
+  "_cycle_scaling": [
+    "N=16 -> 798 cyc; N=32 -> 1582 cyc. Linear in N with ~49 cyc/index at D=64.",
+    "Per row: ~D/4 cycles for the @mov16 walk + ~30 cyc overhead per iteration (DSD setup, index arithmetic).",
+    "Larger D reduces the per-index overhead ratio: D=64 -> 50% overhead vs body; D=256 -> would drop to ~12% overhead."
+  ],
+
+  "wiring": {
+    "files_modified": [
+      "onnx2csl/cnn_emitter.py — _gather_shape_fits budget guard, _emit_gather_kernel, _GATHER_RUN_LAYER_FP16 template, _load_gather_fp16/_run_gather_fp16 pool funcs, _load_layer + _run_layer dispatch, GatherLayer manifest branch with on_pe routing, orchestrator op==Gather dispatch with bounds check, gather_on_pe + gather_shape params through _emit_manifest + emit_cnn",
+      "onnx2csl/__main__.py — --gather-on-pe and --gather-shape flags + fp16 validation"
+    ],
+    "files_created": [
+      "onnx2csl/kernels/gather_f16.csl",
+      "onnx2csl/kernels/gather_f16_layout.csl",
+      "experiments/gather_f16_smoke/run_smoke.py + compile_wsl.sh + compile_xl_wsl.sh",
+      "tests/test_v165_day12_13_gather_wiring.py — 20 structural tests"
+    ],
+    "no_museum_per_memory_rule": "Kernel wired through emit_cnn in the same sprint. The budget guard ensures that oversized shapes (DistilBERT-scale vocab) gracefully fall back to host numpy take rather than crashing."
+  },
+
+  "test_coverage": {
+    "budget_guard": [
+      "Small/medium shapes (V=128/256, D=64) fit single PE",
+      "DistilBERT-scale (V=30522, D=768) rejected (way over budget)",
+      "Boundary cases at exactly the budget threshold"
+    ],
+    "kernel_emit": [
+      "_emit_gather_kernel writes layout.csl, pe_program.csl, meta.json, commands.sh, run_layer.py",
+      "meta.json has op=Gather, mode=data_const, V, D, kernel_N, dtype",
+      "commands.sh has params V/D/N + fabric-dims=8,3",
+      "Rejects fp32; rejects odd V*D; rejects oversized shapes"
+    ],
+    "emit_cnn_plumbing": [
+      "gather_on_pe=True + valid shape creates gather_K/ kernel files",
+      "Manifest step has on_pe=True, V, D, kernel_N, dtype",
+      "Default-off path leaves Gather step in legacy form",
+      "Oversized shapes auto-fall-back: kernel files NOT emitted, on_pe=False in manifest"
+    ],
+    "driver_pool": [
+      "_load_layer dispatches op==Gather to _load_gather_fp16",
+      "_run_layer handles kk==gather_fp16"
+    ],
+    "orchestrator": [
+      "run.py template has on_pe_gather check + chunked call_kernel_session loop with last-tile padding",
+      "Bounds check guards against out-of-range indices (kernel has no internal bounds check)",
+      "Host fallback (np.take) stays present"
+    ],
+    "cli": [
+      "--gather-on-pe + --gather-shape 'V,D,N' flags",
+      "Validation: requires --dtype fp16 + --gather-shape",
+      "Plumbed to emit_cnn(gather_on_pe=..., gather_shape=...)"
+    ]
+  },
+
+  "test_summary": "20/20 new tests pass; 343 total (323 prior + 20 new), 4 skipped. Zero regressions.",
+
+  "_what_this_unlocks": [
+    "Small-vocab transformer demos (custom tokenizers <= ~500 entries) can now route the input embedding fully on-PE — fp16 pipeline is closed end-to-end.",
+    "Combined with v1.65 Day 11 (fused Add+LN) + Day 10 (GELU) + v1.65 fused MLP + v1.50 LayerNorm/RMSNorm: every standard op in a small transformer block has an fp16 on-PE path. The remaining host roundtrips are only for ops the kernel doesn't fit (e.g. large-vocab embedding lookup) — and those gracefully fall back.",
+    "Foundation for Day 14-15 cbfloat16 work and for multi-PE row-shard Gather (DistilBERT-scale)."
+  ],
+
+  "_caveats": [
+    "Single-PE only. Vocab >= ~340 at D=64 doesn't fit. Real transformers (vocab=30k+) get host fallback.",
+    "Pinned to N at compile time. Orchestrator chunks/pads larger seq_len; choose N at typical seq granularity to minimize padding waste.",
+    "Indices must be in [0, V). Orchestrator does a bounds check and falls back to host if any index is out of range — same observability behavior as other on-PE paths with shape mismatches.",
+    "Wiring is structural — end-to-end emit_cnn -> cslc -> simfab smoke on a generated Gather build dir is gated behind the simfab marker. The kernel itself is bit-exact-tested via experiments/gather_f16_smoke/."
+  ],
+
+  "_next": [
+    "Day 14-15: cbfloat16 migration (the wider-mantissa f16 variant Cerebras supports).",
+    "Future: multi-PE row-sharded Gather for DistilBERT-scale vocabularies. Each PE owns V/P_row rows; indices broadcast across the row; matching PE writes its row to the output stream.",
+    "Future: full small-transformer end-to-end with embedding -> attention -> MLP -> LN all on-PE."
+  ],
+
+  "_repro_kernel": "WSL: bash experiments/gather_f16_smoke/compile_wsl.sh  (V=128 D=64 N=16, bit-exact)",
+  "_repro_xl": "WSL: bash experiments/gather_f16_smoke/compile_xl_wsl.sh  (V=256 D=64 N=32, bit-exact)",
+  "_repro_wiring_tests": "cd project1 && python -m pytest tests/test_v165_day12_13_gather_wiring.py -v"
+}

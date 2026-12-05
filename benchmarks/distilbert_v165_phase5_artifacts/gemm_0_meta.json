@@ -1,0 +1,9 @@
+{
+  "M_real": 768,
+  "M_padded": 768,
+  "K": 768,
+  "width": 64,
+  "rows_per_pe": 12,
+  "dtype": "fp16",
+  "op": "Gemm"
+}

@@ -1,0 +1,159 @@
+// summa_gemm_f16.csl — SUMMA Gemm on a P x P PE grid, FP16 variant. v1.60.
+//
+// f16 storage halves per-PE SRAM footprint vs the fp32 sibling
+// (summa_gemm.csl). At P=4 Mt=Kt=Nt=64 (256x256x256 problem):
+//   fp32:  (2*Mt*Kt + 2*Kt*Nt + Mt*Nt) * 4 = 80 KB > 48 KB SRAM   ✗
+//   fp16:  (2*Mt*Kt + 2*Kt*Nt + Mt*Nt) * 2 = 40 KB  ≤ 48 KB        ✓
+//
+// At P=8 Mt=Kt=Nt=64 (512x512x512), same per-PE 40 KB — the headroom
+// is in the GRID dimension, not the per-PE size. f16 unblocks the
+// "meaningful problem sizes" zone where SUMMA's K-parallelism wins.
+//
+// Algorithm identical to summa_gemm.csl. Differences:
+//   - Storage types: f32 -> f16 (A_tile, B_tile, C_tile, *_buffer).
+//   - FMA: @fmacs -> @fmach (4 fmach/cycle vs 2 fmacs/cycle on WSE-2).
+//   - mpi.broadcast count: collectives_2d takes a u32-word count; for
+//     f16 storage that's element_count / 2 (two f16 per u32 word).
+//     Mt*Kt and Kt*Nt MUST be even — enforced by emitter.
+//
+// Precision caveat (same as v1.53 fused_attention_f16):
+//   The K accumulator (C_tile) runs in f16 across P broadcast rounds,
+//   each contributing Kt MACs. Total accumulation length per output
+//   element = K = Kt * P. f16 has ~10 mantissa bits; with K=256
+//   (P=4 Kt=64), worst-case sum precision loses ~log2(256)=8 bits,
+//   leaving ~2 mantissa bits ≈ 0.5 decimal digits. Marginal — Day 3
+//   measures actual error vs numpy ref. If too noisy, v1.61 ships
+//   a mixed-precision variant (f16 storage + f32 C accumulator).
+
+param c2d_params;
+param memcpy_params;
+
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+
+const EXIT:            local_task_id = @get_local_task_id(12);
+const compute_task_id: local_task_id = @get_local_task_id(13);
+const x_task_id:       local_task_id = @get_local_task_id(14);
+const y_task_id:       local_task_id = @get_local_task_id(15);
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+const mpi_y = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.y,
+    .queues = [2]u16{3, 5},
+    .dest_dsr_ids = [1]u16{2},
+    .src0_dsr_ids = [1]u16{2},
+    .src1_dsr_ids = [1]u16{2}
+});
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const P = @get_rectangle().width;
+
+// Per-PE home tiles (column-major), f16 storage.
+var A_tile = @zeros([Mt * Kt]f16);
+var B_tile = @zeros([Kt * Nt]f16);
+var C_tile = @zeros([Mt * Nt]f16);
+
+// Receive buffers for in-flight broadcasts.
+var A_buffer = @zeros([Mt * Kt]f16);
+var B_buffer = @zeros([Kt * Nt]f16);
+
+var ptr_A: [*]f16 = &A_tile;
+var ptr_B: [*]f16 = &B_tile;
+var ptr_C: [*]f16 = &C_tile;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var px: u16;
+var py: u16;
+var step: u16 = 0;
+
+task x_done() void {
+  @activate(compute_task_id);
+}
+
+task y_done() void {
+  @unblock(compute_task_id);
+}
+
+fn main() void {
+  @assert(step < P);
+
+  if (step == 0) {
+    timestamp.enable_tsc();
+    timestamp.get_timestamp(&tsc_start);
+    mpi_x.init();
+    mpi_y.init();
+    px = mpi_x.pe_id;
+    py = mpi_y.pe_id;
+  }
+
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  const Bp = if (py == step) &B_tile  else &B_buffer;
+  // collectives_2d.broadcast takes a u32-word count. f16 storage
+  // packs 2 f16 per u32, so element_count / 2.
+  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), (Mt * Kt) / 2, x_task_id);
+  mpi_y.broadcast(step, @ptrcast([*]u32, Bp), (Kt * Nt) / 2, y_task_id);
+}
+
+task compute() void {
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  const Bp = if (py == step) &B_tile  else &B_buffer;
+
+  // Local Mt x Kt x Nt gemm in f16: C_tile += Ap * Bp.
+  // Same DSD walk as summa_gemm.csl; only the FMA is @fmach.
+  var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+  A_dsd = @set_dsd_base_addr(A_dsd, Ap);
+
+  for (@range(i16, Kt)) |k| {
+    var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+
+    for (@range(i16, Nt)) |j| {
+      const b: f16 = Bp.*[j * Kt + k];
+      @fmach(C_dsd, C_dsd, A_dsd, b);
+      C_dsd = @increment_dsd_offset(C_dsd, Mt, f16);
+    }
+    A_dsd = @increment_dsd_offset(A_dsd, Mt, f16);
+  }
+
+  step += 1;
+  @block(compute_task_id);
+
+  if (step != P) {
+    main();
+  } else {
+    timestamp.get_timestamp(&tsc_end);
+    timestamp.disable_tsc();
+    @activate(EXIT);
+  }
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(compute, compute_task_id);
+  @bind_local_task(x_done, x_task_id);
+  @bind_local_task(y_done, y_task_id);
+  @block(compute_task_id);
+
+  @export_symbol(ptr_A, "A");
+  @export_symbol(ptr_B, "B");
+  @export_symbol(ptr_C, "C");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

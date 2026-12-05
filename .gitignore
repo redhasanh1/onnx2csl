@@ -1,0 +1,67 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+build_*/
+dist/
+
+# Cerebras SDK reference examples (extracted from csl-extras tarball,
+# kept locally for offline lookup; not redistributed because Cerebras's
+# license terms apply to the upstream code).
+.sdk-ref/
+
+# Cerebras SDK binaries / SIF container / vscode extension dropped here
+# locally to learn from. Same license reason — never commit.
+sdkstuff/
+*.egg-info/
+.venv/
+venv/
+.env
+.envrc
+
+# Cerebras SDK build artifacts
+sim_log/
+out/
+*.elf
+*.json.gz
+
+# CSL trace files (these get HUGE)
+*.trace
+*.cstrace
+trace.*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# OS
+Thumbs.db
+
+# Generated CSL artifacts go in build/ which is already ignored
+
+# Public ONNX models — too big to track; fetch with the corresponding
+# public_models/fetch_*.sh script.
+public_models/resnet18-v1-7.onnx
+public_models/mobilenetv2-12.onnx
+public_models/squeezenet1.1-7.onnx
+public_models/distilbert.onnx
+public_models/distilbert_simp.onnx
+public_models/distilbert_simp_basic.onnx
+public_models/distilbert_simp_opt.onnx
+public_models/distilbert_opt.onnx
+public_models/gpt2.onnx
+public_models/gpt2_simp.onnx
+public_models/vit.onnx
+public_models/vit_simp.onnx
+public_models/bert.onnx
+public_models/bert_simp.onnx
+public_models/smollm.onnx
+public_models/smollm_simp.onnx
+
+# Full-size diff-harness fixtures (regenerable via
+# `python trace_shapes.py --emit-fixtures ./fixtures`, ~50-100 MB).
+# IS committed for hermetic CI op-isolation.

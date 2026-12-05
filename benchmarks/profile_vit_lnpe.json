@@ -1,0 +1,5198 @@
+{
+  "build_dir": "C:\\Documents In C local\\project1\\build_vit_lnpe",
+  "host_only": true,
+  "total_us": 1015939.3,
+  "by_path": {
+    "host-numpy": {
+      "count": 392,
+      "us": 981891.2000000005
+    }
+  },
+  "by_op": {
+    "Conv": {
+      "count": 1,
+      "us": 4518.6,
+      "paths": {
+        "host-numpy": 1
+      },
+      "ort_op_types": []
+    },
+    "Reshape": {
+      "count": 49,
+      "us": 633.0,
+      "paths": {
+        "host-numpy": 49
+      },
+      "ort_op_types": []
+    },
+    "Transpose": {
+      "count": 49,
+      "us": 7253.700000000001,
+      "paths": {
+        "host-numpy": 49
+      },
+      "ort_op_types": []
+    },
+    "Concat": {
+      "count": 1,
+      "us": 189.2,
+      "paths": {
+        "host-numpy": 1
+      },
+      "ort_op_types": []
+    },
+    "Add": {
+      "count": 85,
+      "us": 67314.60000000002,
+      "paths": {
+        "host-numpy": 85
+      },
+      "ort_op_types": []
+    },
+    "LayerNorm": {
+      "count": 25,
+      "us": 31213.300000000007,
+      "paths": {
+        "host-numpy": 25
+      },
+      "ort_op_types": []
+    },
+    "Gemm": {
+      "count": 49,
+      "us": 541502.7000000001,
+      "paths": {
+        "host-numpy": 49
+      },
+      "ort_op_types": []
+    },
+    "Split": {
+      "count": 12,
+      "us": 1362.2999999999997,
+      "paths": {
+        "host-numpy": 12
+      },
+      "ort_op_types": []
+    },
+    "MatMul": {
+      "count": 24,
+      "us": 54998.600000000006,
+      "paths": {
+        "host-numpy": 24
+      },
+      "ort_op_types": []
+    },
+    "Div": {
+      "count": 24,
+      "us": 20991.199999999993,
+      "paths": {
+        "host-numpy": 24
+      },
+      "ort_op_types": []
+    },
+    "Softmax": {
+      "count": 12,
+      "us": 23863.6,
+      "paths": {
+        "host-numpy": 12
+      },
+      "ort_op_types": []
+    },
+    "ResidualAdd": {
+      "count": 24,
+      "us": 3258.2999999999997,
+      "paths": {
+        "host-numpy": 24
+      },
+      "ort_op_types": []
+    },
+    "Erf": {
+      "count": 12,
+      "us": 206644.3,
+      "paths": {
+        "host-numpy": 12
+      },
+      "ort_op_types": []
+    },
+    "Mul": {
+      "count": 24,
+      "us": 17737.499999999996,
+      "paths": {
+        "host-numpy": 24
+      },
+      "ort_op_types": []
+    },
+    "Gather": {
+      "count": 1,
+      "us": 410.3,
+      "paths": {
+        "host-numpy": 1
+      },
+      "ort_op_types": []
+    }
+  },
+  "by_op_pe": {},
+  "candidates": [
+    {
+      "op": "Gemm",
+      "count": 49,
+      "wall_ms": 541.5027000000001,
+      "pct_total": 53.3006942442329,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "Erf",
+      "count": 12,
+      "wall_ms": 206.6443,
+      "pct_total": 20.34022111360393,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "high",
+      "ort_op_types": []
+    },
+    {
+      "op": "Add",
+      "count": 85,
+      "wall_ms": 67.31460000000003,
+      "pct_total": 6.6258486112310075,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "MatMul",
+      "count": 24,
+      "wall_ms": 54.9986,
+      "pct_total": 5.413571460420914,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "LayerNorm",
+      "count": 25,
+      "wall_ms": 31.213300000000007,
+      "pct_total": 3.0723587521419837,
+      "est_pe_us_total": 275.4705882352942,
+      "gap_x": 113.30901131753149,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Softmax",
+      "count": 12,
+      "wall_ms": 23.863599999999998,
+      "pct_total": 2.3489198616492146,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "Div",
+      "count": 24,
+      "wall_ms": 20.991199999999992,
+      "pct_total": 2.0661864345635603,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Mul",
+      "count": 24,
+      "wall_ms": 17.737499999999997,
+      "pct_total": 1.7459212376172468,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Transpose",
+      "count": 49,
+      "wall_ms": 7.253700000000001,
+      "pct_total": 0.7139895070502736,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Conv",
+      "count": 1,
+      "wall_ms": 4.5186,
+      "pct_total": 0.4447706669089384,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "ResidualAdd",
+      "count": 24,
+      "wall_ms": 3.2582999999999998,
+      "pct_total": 0.32071797990293316,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Split",
+      "count": 12,
+      "wall_ms": 1.3622999999999996,
+      "pct_total": 0.13409265691365613,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Reshape",
+      "count": 49,
+      "wall_ms": 0.633,
+      "pct_total": 0.06230687207395166,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Gather",
+      "count": 1,
+      "wall_ms": 0.4103,
+      "pct_total": 0.04038627110891369,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Concat",
+      "count": 1,
+      "wall_ms": 0.18919999999999998,
+      "pct_total": 0.018623159867917304,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    }
+  ],
+  "steps": [
+    {
+      "idx": 0,
+      "op": "Conv",
+      "name": "/vit/embeddings/patch_embeddings/projection/Conv",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        768,
+        14,
+        14
+      ],
+      "wall_clock_us": 4518.6
+    },
+    {
+      "idx": 1,
+      "op": "Reshape",
+      "name": "/vit/embeddings/patch_embeddings/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        768,
+        196
+      ],
+      "wall_clock_us": 45.5
+    },
+    {
+      "idx": 2,
+      "op": "Transpose",
+      "name": "/vit/embeddings/patch_embeddings/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        196,
+        768
+      ],
+      "wall_clock_us": 15.0
+    },
+    {
+      "idx": 3,
+      "op": "Concat",
+      "name": "/vit/embeddings/Concat_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 189.2
+    },
+    {
+      "idx": 4,
+      "op": "Add",
+      "name": "/vit/embeddings/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1162.5
+    },
+    {
+      "idx": 5,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.0/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1357.8,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 6,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.0/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 28928.5
+    },
+    {
+      "idx": 7,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 110.1
+    },
+    {
+      "idx": 8,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 832.0
+    },
+    {
+      "idx": 9,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 589.5
+    },
+    {
+      "idx": 10,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.0/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 14.1
+    },
+    {
+      "idx": 11,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 616.5
+    },
+    {
+      "idx": 12,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.0/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.4
+    },
+    {
+      "idx": 13,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.0/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 153.5
+    },
+    {
+      "idx": 14,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.0/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.5
+    },
+    {
+      "idx": 15,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.0/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 136.5
+    },
+    {
+      "idx": 16,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.0/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 216.4
+    },
+    {
+      "idx": 17,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.0/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3623.8
+    },
+    {
+      "idx": 18,
+      "op": "Div",
+      "name": "/vit/encoder/layer.0/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1022.9
+    },
+    {
+      "idx": 19,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.0/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2076.6
+    },
+    {
+      "idx": 20,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.0/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1918.8
+    },
+    {
+      "idx": 21,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.0/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 137.0
+    },
+    {
+      "idx": 22,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.0/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 13.7
+    },
+    {
+      "idx": 23,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.0/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3502.2
+    },
+    {
+      "idx": 24,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 575.8
+    },
+    {
+      "idx": 25,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.0/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 155.1
+    },
+    {
+      "idx": 26,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.0/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1224.8,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 27,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.0/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 11309.4
+    },
+    {
+      "idx": 28,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1193.2
+    },
+    {
+      "idx": 29,
+      "op": "Div",
+      "name": "/vit/encoder/layer.0/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 805.7
+    },
+    {
+      "idx": 30,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.0/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 13941.0
+    },
+    {
+      "idx": 31,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1064.0
+    },
+    {
+      "idx": 32,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.0/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 598.3
+    },
+    {
+      "idx": 33,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.0/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 834.9
+    },
+    {
+      "idx": 34,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.0/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 15252.7
+    },
+    {
+      "idx": 35,
+      "op": "Add",
+      "name": "/vit/encoder/layer.0/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 837.3
+    },
+    {
+      "idx": 36,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.0/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 169.7
+    },
+    {
+      "idx": 37,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.1/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1341.7,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 38,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.1/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 15608.3
+    },
+    {
+      "idx": 39,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 134.9
+    },
+    {
+      "idx": 40,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 783.2
+    },
+    {
+      "idx": 41,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 569.6
+    },
+    {
+      "idx": 42,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.1/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.7
+    },
+    {
+      "idx": 43,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 547.1
+    },
+    {
+      "idx": 44,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.1/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.9
+    },
+    {
+      "idx": 45,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.1/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 133.8
+    },
+    {
+      "idx": 46,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.1/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.4
+    },
+    {
+      "idx": 47,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.1/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 125.7
+    },
+    {
+      "idx": 48,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.1/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 185.0
+    },
+    {
+      "idx": 49,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.1/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3402.6
+    },
+    {
+      "idx": 50,
+      "op": "Div",
+      "name": "/vit/encoder/layer.1/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 759.7
+    },
+    {
+      "idx": 51,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.1/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2154.3
+    },
+    {
+      "idx": 52,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.1/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1263.0
+    },
+    {
+      "idx": 53,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.1/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 152.9
+    },
+    {
+      "idx": 54,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.1/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 14.8
+    },
+    {
+      "idx": 55,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.1/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3783.3
+    },
+    {
+      "idx": 56,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 578.9
+    },
+    {
+      "idx": 57,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 158.5
+    },
+    {
+      "idx": 58,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.1/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1276.2,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 59,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.1/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 12383.6
+    },
+    {
+      "idx": 60,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1269.5
+    },
+    {
+      "idx": 61,
+      "op": "Div",
+      "name": "/vit/encoder/layer.1/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 851.2
+    },
+    {
+      "idx": 62,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.1/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 14411.4
+    },
+    {
+      "idx": 63,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 953.1
+    },
+    {
+      "idx": 64,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.1/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 548.4
+    },
+    {
+      "idx": 65,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.1/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 832.5
+    },
+    {
+      "idx": 66,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.1/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12889.2
+    },
+    {
+      "idx": 67,
+      "op": "Add",
+      "name": "/vit/encoder/layer.1/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 735.7
+    },
+    {
+      "idx": 68,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.1/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 162.3
+    },
+    {
+      "idx": 69,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.2/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1290.5,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 70,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.2/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 8352.1
+    },
+    {
+      "idx": 71,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 112.3
+    },
+    {
+      "idx": 72,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 748.7
+    },
+    {
+      "idx": 73,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 639.2
+    },
+    {
+      "idx": 74,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.2/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.4
+    },
+    {
+      "idx": 75,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 548.0
+    },
+    {
+      "idx": 76,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.2/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.1
+    },
+    {
+      "idx": 77,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.2/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 114.7
+    },
+    {
+      "idx": 78,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.2/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.3
+    },
+    {
+      "idx": 79,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.2/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 118.5
+    },
+    {
+      "idx": 80,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.2/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 187.8
+    },
+    {
+      "idx": 81,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.2/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3011.5
+    },
+    {
+      "idx": 82,
+      "op": "Div",
+      "name": "/vit/encoder/layer.2/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 922.2
+    },
+    {
+      "idx": 83,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.2/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2081.6
+    },
+    {
+      "idx": 84,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.2/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1330.2
+    },
+    {
+      "idx": 85,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.2/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 130.8
+    },
+    {
+      "idx": 86,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.2/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12.1
+    },
+    {
+      "idx": 87,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.2/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3469.6
+    },
+    {
+      "idx": 88,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 582.3
+    },
+    {
+      "idx": 89,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 153.0
+    },
+    {
+      "idx": 90,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.2/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1185.8,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 91,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.2/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 20724.4
+    },
+    {
+      "idx": 92,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1393.1
+    },
+    {
+      "idx": 93,
+      "op": "Div",
+      "name": "/vit/encoder/layer.2/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1011.5
+    },
+    {
+      "idx": 94,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.2/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 13263.5
+    },
+    {
+      "idx": 95,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1076.0
+    },
+    {
+      "idx": 96,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.2/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 616.8
+    },
+    {
+      "idx": 97,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.2/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 955.2
+    },
+    {
+      "idx": 98,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.2/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12735.6
+    },
+    {
+      "idx": 99,
+      "op": "Add",
+      "name": "/vit/encoder/layer.2/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 735.6
+    },
+    {
+      "idx": 100,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.2/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 157.5
+    },
+    {
+      "idx": 101,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.3/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1576.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 102,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.3/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 11065.9
+    },
+    {
+      "idx": 103,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 111.8
+    },
+    {
+      "idx": 104,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 761.0
+    },
+    {
+      "idx": 105,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 560.3
+    },
+    {
+      "idx": 106,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.3/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.6
+    },
+    {
+      "idx": 107,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 551.9
+    },
+    {
+      "idx": 108,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.3/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.6
+    },
+    {
+      "idx": 109,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.3/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 132.3
+    },
+    {
+      "idx": 110,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.3/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.7
+    },
+    {
+      "idx": 111,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.3/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 123.4
+    },
+    {
+      "idx": 112,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.3/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 176.3
+    },
+    {
+      "idx": 113,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.3/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3155.8
+    },
+    {
+      "idx": 114,
+      "op": "Div",
+      "name": "/vit/encoder/layer.3/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 910.8
+    },
+    {
+      "idx": 115,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.3/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2046.3
+    },
+    {
+      "idx": 116,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.3/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1455.3
+    },
+    {
+      "idx": 117,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.3/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 138.3
+    },
+    {
+      "idx": 118,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.3/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 13.9
+    },
+    {
+      "idx": 119,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.3/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3762.2
+    },
+    {
+      "idx": 120,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 598.6
+    },
+    {
+      "idx": 121,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.3/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 159.4
+    },
+    {
+      "idx": 122,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.3/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1156.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 123,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.3/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 12798.4
+    },
+    {
+      "idx": 124,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1166.2
+    },
+    {
+      "idx": 125,
+      "op": "Div",
+      "name": "/vit/encoder/layer.3/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 885.8
+    },
+    {
+      "idx": 126,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.3/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 13547.8
+    },
+    {
+      "idx": 127,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1128.0
+    },
+    {
+      "idx": 128,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.3/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 690.7
+    },
+    {
+      "idx": 129,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.3/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1031.9
+    },
+    {
+      "idx": 130,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.3/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 13015.0
+    },
+    {
+      "idx": 131,
+      "op": "Add",
+      "name": "/vit/encoder/layer.3/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 723.8
+    },
+    {
+      "idx": 132,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.3/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 79.9
+    },
+    {
+      "idx": 133,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.4/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1205.0,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 134,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.4/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 7906.0
+    },
+    {
+      "idx": 135,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 99.0
+    },
+    {
+      "idx": 136,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 639.8
+    },
+    {
+      "idx": 137,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 498.8
+    },
+    {
+      "idx": 138,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.4/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.8
+    },
+    {
+      "idx": 139,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 539.8
+    },
+    {
+      "idx": 140,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.4/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.6
+    },
+    {
+      "idx": 141,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.4/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 121.9
+    },
+    {
+      "idx": 142,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.4/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.1
+    },
+    {
+      "idx": 143,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.4/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 122.8
+    },
+    {
+      "idx": 144,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.4/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 185.3
+    },
+    {
+      "idx": 145,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.4/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2953.2
+    },
+    {
+      "idx": 146,
+      "op": "Div",
+      "name": "/vit/encoder/layer.4/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 998.4
+    },
+    {
+      "idx": 147,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.4/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1955.1
+    },
+    {
+      "idx": 148,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.4/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1693.3
+    },
+    {
+      "idx": 149,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.4/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 142.0
+    },
+    {
+      "idx": 150,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.4/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 27.6
+    },
+    {
+      "idx": 151,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.4/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3410.6
+    },
+    {
+      "idx": 152,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 566.2
+    },
+    {
+      "idx": 153,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.4/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 159.9
+    },
+    {
+      "idx": 154,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.4/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1150.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 155,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.4/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 21272.8
+    },
+    {
+      "idx": 156,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1288.9
+    },
+    {
+      "idx": 157,
+      "op": "Div",
+      "name": "/vit/encoder/layer.4/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 858.3
+    },
+    {
+      "idx": 158,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.4/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 14754.2
+    },
+    {
+      "idx": 159,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1203.2
+    },
+    {
+      "idx": 160,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.4/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 600.4
+    },
+    {
+      "idx": 161,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.4/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 923.4
+    },
+    {
+      "idx": 162,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.4/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12987.1
+    },
+    {
+      "idx": 163,
+      "op": "Add",
+      "name": "/vit/encoder/layer.4/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 842.3
+    },
+    {
+      "idx": 164,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.4/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 110.0
+    },
+    {
+      "idx": 165,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.5/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1314.9,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 166,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.5/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 11189.3
+    },
+    {
+      "idx": 167,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 126.0
+    },
+    {
+      "idx": 168,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 691.9
+    },
+    {
+      "idx": 169,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 501.4
+    },
+    {
+      "idx": 170,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.5/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.9
+    },
+    {
+      "idx": 171,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 544.0
+    },
+    {
+      "idx": 172,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.5/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.6
+    },
+    {
+      "idx": 173,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.5/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 124.3
+    },
+    {
+      "idx": 174,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.5/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 7.8
+    },
+    {
+      "idx": 175,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.5/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 135.3
+    },
+    {
+      "idx": 176,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.5/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 208.2
+    },
+    {
+      "idx": 177,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.5/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2831.2
+    },
+    {
+      "idx": 178,
+      "op": "Div",
+      "name": "/vit/encoder/layer.5/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 951.3
+    },
+    {
+      "idx": 179,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.5/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2117.3
+    },
+    {
+      "idx": 180,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.5/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1571.6
+    },
+    {
+      "idx": 181,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.5/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 165.4
+    },
+    {
+      "idx": 182,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.5/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 16.3
+    },
+    {
+      "idx": 183,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.5/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3693.1
+    },
+    {
+      "idx": 184,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 581.5
+    },
+    {
+      "idx": 185,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.5/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 153.1
+    },
+    {
+      "idx": 186,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.5/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1182.6,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 187,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.5/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 11275.4
+    },
+    {
+      "idx": 188,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1176.2
+    },
+    {
+      "idx": 189,
+      "op": "Div",
+      "name": "/vit/encoder/layer.5/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 803.8
+    },
+    {
+      "idx": 190,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.5/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 15617.0
+    },
+    {
+      "idx": 191,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1093.5
+    },
+    {
+      "idx": 192,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.5/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 541.6
+    },
+    {
+      "idx": 193,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.5/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 871.9
+    },
+    {
+      "idx": 194,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.5/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 13363.2
+    },
+    {
+      "idx": 195,
+      "op": "Add",
+      "name": "/vit/encoder/layer.5/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 728.5
+    },
+    {
+      "idx": 196,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.5/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 81.6
+    },
+    {
+      "idx": 197,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.6/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1128.3,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 198,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.6/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 8129.1
+    },
+    {
+      "idx": 199,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 153.6
+    },
+    {
+      "idx": 200,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 703.2
+    },
+    {
+      "idx": 201,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 532.3
+    },
+    {
+      "idx": 202,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.6/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.0
+    },
+    {
+      "idx": 203,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 562.6
+    },
+    {
+      "idx": 204,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.6/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.0
+    },
+    {
+      "idx": 205,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.6/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 131.3
+    },
+    {
+      "idx": 206,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.6/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.1
+    },
+    {
+      "idx": 207,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.6/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 132.2
+    },
+    {
+      "idx": 208,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.6/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 176.8
+    },
+    {
+      "idx": 209,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.6/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3173.9
+    },
+    {
+      "idx": 210,
+      "op": "Div",
+      "name": "/vit/encoder/layer.6/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 754.8
+    },
+    {
+      "idx": 211,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.6/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1875.9
+    },
+    {
+      "idx": 212,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.6/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1090.6
+    },
+    {
+      "idx": 213,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.6/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 125.3
+    },
+    {
+      "idx": 214,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.6/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12.1
+    },
+    {
+      "idx": 215,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.6/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3379.8
+    },
+    {
+      "idx": 216,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 534.8
+    },
+    {
+      "idx": 217,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.6/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 152.3
+    },
+    {
+      "idx": 218,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.6/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1165.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 219,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.6/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 12018.2
+    },
+    {
+      "idx": 220,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1173.3
+    },
+    {
+      "idx": 221,
+      "op": "Div",
+      "name": "/vit/encoder/layer.6/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 788.8
+    },
+    {
+      "idx": 222,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.6/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 15693.0
+    },
+    {
+      "idx": 223,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1082.3
+    },
+    {
+      "idx": 224,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.6/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 554.1
+    },
+    {
+      "idx": 225,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.6/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 815.5
+    },
+    {
+      "idx": 226,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.6/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 14419.1
+    },
+    {
+      "idx": 227,
+      "op": "Add",
+      "name": "/vit/encoder/layer.6/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 730.6
+    },
+    {
+      "idx": 228,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.6/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 83.7
+    },
+    {
+      "idx": 229,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.7/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1276.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 230,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.7/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 14656.9
+    },
+    {
+      "idx": 231,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 103.3
+    },
+    {
+      "idx": 232,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 714.2
+    },
+    {
+      "idx": 233,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 494.5
+    },
+    {
+      "idx": 234,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.7/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.8
+    },
+    {
+      "idx": 235,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 557.5
+    },
+    {
+      "idx": 236,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.7/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 20.6
+    },
+    {
+      "idx": 237,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.7/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 131.1
+    },
+    {
+      "idx": 238,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.7/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.3
+    },
+    {
+      "idx": 239,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.7/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 136.9
+    },
+    {
+      "idx": 240,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.7/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 223.0
+    },
+    {
+      "idx": 241,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.7/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3383.4
+    },
+    {
+      "idx": 242,
+      "op": "Div",
+      "name": "/vit/encoder/layer.7/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1309.1
+    },
+    {
+      "idx": 243,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.7/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 2019.8
+    },
+    {
+      "idx": 244,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.7/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1383.3
+    },
+    {
+      "idx": 245,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.7/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 143.0
+    },
+    {
+      "idx": 246,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.7/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12.5
+    },
+    {
+      "idx": 247,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.7/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3388.4
+    },
+    {
+      "idx": 248,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 582.8
+    },
+    {
+      "idx": 249,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.7/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 144.4
+    },
+    {
+      "idx": 250,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.7/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1175.2,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 251,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.7/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 14529.3
+    },
+    {
+      "idx": 252,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1151.8
+    },
+    {
+      "idx": 253,
+      "op": "Div",
+      "name": "/vit/encoder/layer.7/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 774.2
+    },
+    {
+      "idx": 254,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.7/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 16607.8
+    },
+    {
+      "idx": 255,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1155.5
+    },
+    {
+      "idx": 256,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.7/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 585.9
+    },
+    {
+      "idx": 257,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.7/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 852.7
+    },
+    {
+      "idx": 258,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.7/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12695.4
+    },
+    {
+      "idx": 259,
+      "op": "Add",
+      "name": "/vit/encoder/layer.7/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 690.9
+    },
+    {
+      "idx": 260,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.7/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 73.1
+    },
+    {
+      "idx": 261,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.8/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1130.7,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 262,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.8/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 8747.2
+    },
+    {
+      "idx": 263,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 104.8
+    },
+    {
+      "idx": 264,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 712.6
+    },
+    {
+      "idx": 265,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 588.3
+    },
+    {
+      "idx": 266,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.8/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.2
+    },
+    {
+      "idx": 267,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 556.1
+    },
+    {
+      "idx": 268,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.8/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.1
+    },
+    {
+      "idx": 269,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.8/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 182.0
+    },
+    {
+      "idx": 270,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.8/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 9.1
+    },
+    {
+      "idx": 271,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.8/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 193.4
+    },
+    {
+      "idx": 272,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.8/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 206.4
+    },
+    {
+      "idx": 273,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.8/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3271.1
+    },
+    {
+      "idx": 274,
+      "op": "Div",
+      "name": "/vit/encoder/layer.8/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 950.2
+    },
+    {
+      "idx": 275,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.8/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1891.9
+    },
+    {
+      "idx": 276,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.8/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1185.0
+    },
+    {
+      "idx": 277,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.8/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 140.5
+    },
+    {
+      "idx": 278,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.8/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12.1
+    },
+    {
+      "idx": 279,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.8/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3976.8
+    },
+    {
+      "idx": 280,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 649.7
+    },
+    {
+      "idx": 281,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.8/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 236.1
+    },
+    {
+      "idx": 282,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.8/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1368.5,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 283,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.8/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 42438.8
+    },
+    {
+      "idx": 284,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1305.3
+    },
+    {
+      "idx": 285,
+      "op": "Div",
+      "name": "/vit/encoder/layer.8/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 801.3
+    },
+    {
+      "idx": 286,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.8/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 18979.8
+    },
+    {
+      "idx": 287,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1242.9
+    },
+    {
+      "idx": 288,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.8/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 658.2
+    },
+    {
+      "idx": 289,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.8/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 955.5
+    },
+    {
+      "idx": 290,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.8/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 13806.6
+    },
+    {
+      "idx": 291,
+      "op": "Add",
+      "name": "/vit/encoder/layer.8/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 793.2
+    },
+    {
+      "idx": 292,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.8/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 95.7
+    },
+    {
+      "idx": 293,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.9/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1210.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 294,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.9/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 8293.7
+    },
+    {
+      "idx": 295,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 109.3
+    },
+    {
+      "idx": 296,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 651.0
+    },
+    {
+      "idx": 297,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 484.5
+    },
+    {
+      "idx": 298,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.9/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.0
+    },
+    {
+      "idx": 299,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 538.9
+    },
+    {
+      "idx": 300,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.9/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.8
+    },
+    {
+      "idx": 301,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.9/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 130.1
+    },
+    {
+      "idx": 302,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.9/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.8
+    },
+    {
+      "idx": 303,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.9/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 138.3
+    },
+    {
+      "idx": 304,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.9/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 187.4
+    },
+    {
+      "idx": 305,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.9/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3294.6
+    },
+    {
+      "idx": 306,
+      "op": "Div",
+      "name": "/vit/encoder/layer.9/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 793.2
+    },
+    {
+      "idx": 307,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.9/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1889.5
+    },
+    {
+      "idx": 308,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.9/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1271.9
+    },
+    {
+      "idx": 309,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.9/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 128.7
+    },
+    {
+      "idx": 310,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.9/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12.4
+    },
+    {
+      "idx": 311,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.9/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3425.8
+    },
+    {
+      "idx": 312,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 539.2
+    },
+    {
+      "idx": 313,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.9/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 153.1
+    },
+    {
+      "idx": 314,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.9/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1147.1,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 315,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.9/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 10957.1
+    },
+    {
+      "idx": 316,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1134.0
+    },
+    {
+      "idx": 317,
+      "op": "Div",
+      "name": "/vit/encoder/layer.9/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 802.1
+    },
+    {
+      "idx": 318,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.9/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 22597.5
+    },
+    {
+      "idx": 319,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1204.3
+    },
+    {
+      "idx": 320,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.9/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 590.8
+    },
+    {
+      "idx": 321,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.9/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 837.2
+    },
+    {
+      "idx": 322,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.9/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12953.9
+    },
+    {
+      "idx": 323,
+      "op": "Add",
+      "name": "/vit/encoder/layer.9/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 721.5
+    },
+    {
+      "idx": 324,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.9/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 83.6
+    },
+    {
+      "idx": 325,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.10/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1132.3,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 326,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.10/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 9534.6
+    },
+    {
+      "idx": 327,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 101.6
+    },
+    {
+      "idx": 328,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 711.0
+    },
+    {
+      "idx": 329,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 542.1
+    },
+    {
+      "idx": 330,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.10/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.2
+    },
+    {
+      "idx": 331,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 575.4
+    },
+    {
+      "idx": 332,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.10/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.8
+    },
+    {
+      "idx": 333,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.10/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 132.2
+    },
+    {
+      "idx": 334,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.10/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 8.0
+    },
+    {
+      "idx": 335,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.10/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 135.2
+    },
+    {
+      "idx": 336,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.10/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 197.0
+    },
+    {
+      "idx": 337,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.10/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3153.3
+    },
+    {
+      "idx": 338,
+      "op": "Div",
+      "name": "/vit/encoder/layer.10/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 750.8
+    },
+    {
+      "idx": 339,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.10/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1879.3
+    },
+    {
+      "idx": 340,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.10/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1197.5
+    },
+    {
+      "idx": 341,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.10/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 126.2
+    },
+    {
+      "idx": 342,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.10/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 10.4
+    },
+    {
+      "idx": 343,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.10/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 4188.2
+    },
+    {
+      "idx": 344,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 946.3
+    },
+    {
+      "idx": 345,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.10/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 232.8
+    },
+    {
+      "idx": 346,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.10/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1529.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 347,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.10/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 11089.0
+    },
+    {
+      "idx": 348,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1326.9
+    },
+    {
+      "idx": 349,
+      "op": "Div",
+      "name": "/vit/encoder/layer.10/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 912.9
+    },
+    {
+      "idx": 350,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.10/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 24532.0
+    },
+    {
+      "idx": 351,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 993.5
+    },
+    {
+      "idx": 352,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.10/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 556.8
+    },
+    {
+      "idx": 353,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.10/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 835.1
+    },
+    {
+      "idx": 354,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.10/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 12818.1
+    },
+    {
+      "idx": 355,
+      "op": "Add",
+      "name": "/vit/encoder/layer.10/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 705.4
+    },
+    {
+      "idx": 356,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.10/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 75.9
+    },
+    {
+      "idx": 357,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.11/layernorm_before/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1146.7,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 358,
+      "op": "Gemm",
+      "name": "matmul_/vit/encoder/layer.11/layernorm_before/Add_1_output_0",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        2304
+      ],
+      "wall_clock_us": 8821.0
+    },
+    {
+      "idx": 359,
+      "op": "Split",
+      "name": "split",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 95.6
+    },
+    {
+      "idx": 360,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/attention/attention/query/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 684.5
+    },
+    {
+      "idx": 361,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/attention/attention/key/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 540.8
+    },
+    {
+      "idx": 362,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.11/attention/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.8
+    },
+    {
+      "idx": 363,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/attention/attention/value/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 564.2
+    },
+    {
+      "idx": 364,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.11/attention/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.8
+    },
+    {
+      "idx": 365,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.11/attention/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 129.3
+    },
+    {
+      "idx": 366,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.11/attention/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 7.9
+    },
+    {
+      "idx": 367,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.11/attention/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 129.4
+    },
+    {
+      "idx": 368,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.11/attention/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        197
+      ],
+      "wall_clock_us": 188.3
+    },
+    {
+      "idx": 369,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.11/attention/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 3190.9
+    },
+    {
+      "idx": 370,
+      "op": "Div",
+      "name": "/vit/encoder/layer.11/attention/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 763.6
+    },
+    {
+      "idx": 371,
+      "op": "Softmax",
+      "name": "/vit/encoder/layer.11/attention/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        197
+      ],
+      "wall_clock_us": 1876.0
+    },
+    {
+      "idx": 372,
+      "op": "MatMul",
+      "name": "/vit/encoder/layer.11/attention/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        197,
+        64
+      ],
+      "wall_clock_us": 1192.8
+    },
+    {
+      "idx": 373,
+      "op": "Transpose",
+      "name": "/vit/encoder/layer.11/attention/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        12,
+        64
+      ],
+      "wall_clock_us": 126.6
+    },
+    {
+      "idx": 374,
+      "op": "Reshape",
+      "name": "/vit/encoder/layer.11/attention/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 10.8
+    },
+    {
+      "idx": 375,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.11/attention/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 3467.7
+    },
+    {
+      "idx": 376,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/attention/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 547.2
+    },
+    {
+      "idx": 377,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.11/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 135.6
+    },
+    {
+      "idx": 378,
+      "op": "LayerNorm",
+      "name": "/vit/encoder/layer.11/layernorm_after/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1353.5,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 379,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.11/intermediate/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 11147.4
+    },
+    {
+      "idx": 380,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/intermediate/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1150.4
+    },
+    {
+      "idx": 381,
+      "op": "Div",
+      "name": "/vit/encoder/layer.11/intermediate/intermediate_act_fn/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 808.6
+    },
+    {
+      "idx": 382,
+      "op": "Erf",
+      "name": "/vit/encoder/layer.11/intermediate/intermediate_act_fn/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 22699.3
+    },
+    {
+      "idx": 383,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/intermediate/intermediate_act_fn/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 1095.4
+    },
+    {
+      "idx": 384,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.11/intermediate/intermediate_act_fn/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 598.6
+    },
+    {
+      "idx": 385,
+      "op": "Mul",
+      "name": "/vit/encoder/layer.11/intermediate/intermediate_act_fn/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        3072
+      ],
+      "wall_clock_us": 851.1
+    },
+    {
+      "idx": 386,
+      "op": "Gemm",
+      "name": "/vit/encoder/layer.11/output/dense/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 14224.8
+    },
+    {
+      "idx": 387,
+      "op": "Add",
+      "name": "/vit/encoder/layer.11/output/dense/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 727.1
+    },
+    {
+      "idx": 388,
+      "op": "ResidualAdd",
+      "name": "/vit/encoder/layer.11/output/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 92.0
+    },
+    {
+      "idx": 389,
+      "op": "LayerNorm",
+      "name": "/vit/layernorm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        197,
+        768
+      ],
+      "wall_clock_us": 1186.9,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 390,
+      "op": "Gather",
+      "name": "/Gather",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        768
+      ],
+      "wall_clock_us": 410.3
+    },
+    {
+      "idx": 391,
+      "op": "Gemm",
+      "name": "/classifier/Gemm",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        1000
+      ],
+      "wall_clock_us": 3717.9
+    }
+  ]
+}

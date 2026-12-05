@@ -1,0 +1,56 @@
+// gather_multi_chunked_f16_layout.csl — 1xP_col fabric for chunked
+// row-shard Gather. v1.65 Day 18 #3 Phase 3.
+
+param V:        i16;
+param D:        i16;
+param N:        i16;
+param N_TILE:   i16;
+param V_per_pe: i16;
+param P_col:    i16;
+
+comptime {
+  @comptime_assert(V_per_pe * P_col >= V);
+  @comptime_assert(D >= 1);
+  @comptime_assert(N >= 1);
+  @comptime_assert(N_TILE >= 1);
+  @comptime_assert(N_TILE <= N);
+  @comptime_assert(@as(i16, @as(i16, N / N_TILE) * N_TILE) == N);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = P_col,
+  .height = 1,
+});
+
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(P_col, 1);
+
+  var Px: u16 = 0;
+  while (Px < @as(u16, P_col)) : (Px += 1) {
+    const memcpy_params = memcpy.get_params(Px);
+    const c2d_params = c2d.get_params(Px, 0, .{
+      .x_colors      = .{ @get_color(0),         @get_color(1) },
+      .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+      .y_colors      = .{ @get_color(4),         @get_color(5) },
+      .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+    });
+    @set_tile_code(Px, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy_params,
+      .c2d_params    = c2d_params,
+      .V        = V,
+      .D        = D,
+      .N        = N,
+      .N_TILE   = N_TILE,
+      .V_per_pe = V_per_pe,
+    });
+  }
+
+  @export_name("data",      [*]f16, true);
+  @export_name("indices",   [*]u32, true);
+  @export_name("y",         [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

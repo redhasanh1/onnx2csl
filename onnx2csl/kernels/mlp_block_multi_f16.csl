@@ -1,0 +1,185 @@
+// mlp_block_multi_f16.csl — multi-PE fused MLP block. v1.65 Day 2.
+//
+// Width-sharded fused Gemm1+ReLU+Gemm2 with an intra-slice all-gather
+// of y1 between the two Gemms. The Day 1 kernel ran everything single-
+// PE which capped at hidden ~16; Day 2 unlocks bigger shapes by row-
+// sharding both weight matrices across `width` PEs.
+//
+// Per-PE work:
+//   Phase 1 (Gemm1+ReLU on local slice):
+//     y1_local[i] = ReLU(sum_k W1_shard[i, k] * x[k] + b1_shard[i])
+//                   for i in [0, M_per_pe), M_per_pe = INTER / width
+//   Phase 2 (intra-slice all-gather):
+//     after Gemm1 each PE has y1_local (its slice of y1).
+//     Run `width` mpi_x broadcasts: at step s, PE with px=s broadcasts
+//     its y1_local to every PE in the row. Each receiver writes the
+//     slice into y1_full at offset s*M_per_pe.
+//     After all steps, every PE has the full y1[INTER].
+//   Phase 3 (Gemm2 on local W2 slice):
+//     y2_local[j] = sum_k W2_shard[j, k] * y1_full[k] + b2_shard[j]
+//                   for j in [0, M2_per_pe), M2_per_pe = HIDDEN / width
+//
+// Storage per PE at width=2 HIDDEN=16 INTER=64:
+//   W1_shard: 32*16*2 = 1 KB
+//   W2_shard:  8*64*2 = 1 KB
+//   b1_shard: 32*2    = 64 B
+//   b2_shard:  8*2    = 16 B
+//   x:        16*2    = 32 B (replicated via memcpy_h2d_rowbcast)
+//   y1_local: 32*2    = 64 B
+//   y1_full:  64*2    = 128 B (filled by all-gather)
+//   y2_local:  8*2    = 16 B
+//   Total: ~2.4 KB / 47 KB                                          ✓
+//
+// Constraints:
+//   - INTER  % width == 0      (W1's M dim shards evenly)
+//   - HIDDEN % width == 0      (W2's M dim shards evenly)
+//   - M_per_pe % 2 == 0        (u32-paired f16 transfer for allgather)
+//   - INTER % 2 == 0           (y1_full transfer)
+//   - HIDDEN % 2 == 0          (y2 transfer)
+
+param c2d_params;
+param memcpy_params;
+
+param HIDDEN:    i16;    // input + output dim
+param INTER:     i16;    // intermediate dim (typically 4 * HIDDEN)
+param M_per_pe:  i16;    // INTER / width: per-PE rows of W1 and y1
+param M2_per_pe: i16;    // HIDDEN / width: per-PE rows of W2 and y2
+
+const EXIT:            local_task_id = @get_local_task_id(12);
+const gemm2_task_id:   local_task_id = @get_local_task_id(13);
+const x_task_id:       local_task_id = @get_local_task_id(14);
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const WIDTH = @get_rectangle().width;
+
+// Static (staged once at session load).
+var W1_shard: [@as(i32, M_per_pe)  * @as(i32, HIDDEN)]f16 align(16);
+var b1_shard: [M_per_pe]f16  align(16);
+var W2_shard: [@as(i32, M2_per_pe) * @as(i32, INTER)]f16  align(16);
+var b2_shard: [M2_per_pe]f16 align(16);
+
+// Per-call activation buffers.
+var x:        [HIDDEN]f16     align(16);    // replicated across all PEs in the row
+var y1_local: [M_per_pe]f16   align(16);    // Gemm1 output, this PE's slice
+var y1_full:  [INTER]f16      align(16);    // after allgather
+var y2_local: [M2_per_pe]f16  align(16);    // Gemm2 output, this PE's slice
+
+var W1_ptr: [*]f16 = &W1_shard;
+var b1_ptr: [*]f16 = &b1_shard;
+var W2_ptr: [*]f16 = &W2_shard;
+var b2_ptr: [*]f16 = &b2_shard;
+var x_ptr:  [*]f16 = &x;
+var y2_ptr: [*]f16 = &y2_local;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+const y1_local_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y1_local, .extent = M_per_pe  });
+const y2_local_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y2_local, .extent = M2_per_pe });
+const b1_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &b1_shard, .extent = M_per_pe  });
+const b2_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &b2_shard, .extent = M2_per_pe });
+
+var px: u16;
+var allgather_step: u16 = 0;
+
+fn run_allgather_step() void {
+  // Every PE in the row participates. PE with px == allgather_step is
+  // the source; others receive into y1_full at offset step*M_per_pe.
+  // Same ptr expression works for both because the source's local
+  // slice IS at y1_full[px*M_per_pe] after copy_local_to_full().
+  const dst = @ptrcast([*]u32, &y1_full[@as(i32, allgather_step) * @as(i32, M_per_pe)]);
+  mpi_x.broadcast(allgather_step, dst, (M_per_pe / 2), x_task_id);
+}
+
+task x_done() void {
+  allgather_step += 1;
+  if (allgather_step < @as(u16, WIDTH)) {
+    run_allgather_step();
+  } else {
+    @activate(gemm2_task_id);
+  }
+}
+
+task gemm2() void {
+  // Gemm2: y2_local[j] = sum_k W2_shard[j, k] * y1_full[k] + b2_shard[j]
+  // W2_shard is [M2_per_pe, INTER] col-major: W2[j, k] at offset k*M2_per_pe+j.
+  var i: i16 = 0;
+  while (i < M2_per_pe) : (i += 1) { y2_local[i] = @as(f16, 0.0); }
+
+  var W2_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W2_shard, .extent = M2_per_pe });
+  for (@range(i16, INTER)) |k| {
+    @fmach(y2_local_dsd, y2_local_dsd, W2_col_dsd, y1_full[k]);
+    W2_col_dsd = @increment_dsd_offset(W2_col_dsd, M2_per_pe, f16);
+  }
+  @faddh(y2_local_dsd, y2_local_dsd, b2_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+  @activate(EXIT);
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+  mpi_x.init();
+  px = mpi_x.pe_id;
+
+  // === Phase 1: Gemm1 + ReLU on local slice ===
+  // W1_shard is [M_per_pe, HIDDEN] col-major: W1[i, k] at offset k*M_per_pe+i.
+  var i: i16 = 0;
+  while (i < M_per_pe) : (i += 1) { y1_local[i] = @as(f16, 0.0); }
+
+  var W1_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W1_shard, .extent = M_per_pe });
+  for (@range(i16, HIDDEN)) |k| {
+    @fmach(y1_local_dsd, y1_local_dsd, W1_col_dsd, x[k]);
+    W1_col_dsd = @increment_dsd_offset(W1_col_dsd, M_per_pe, f16);
+  }
+  @faddh(y1_local_dsd, y1_local_dsd, b1_dsd);
+  // ReLU — DSD-vectorized via @fmaxh (v1.65 Day 18 / #9).
+  // Was a scalar while-loop; now one builtin running at 4 fmach/cycle
+  // on f16 DSDs. Saves ~M_per_pe * 0.75 cycles per FFN block.
+  @fmaxh(y1_local_dsd, y1_local_dsd, @as(f16, 0.0));
+
+  // === Phase 2 prep: copy my y1_local into y1_full at my offset ===
+  var c: i16 = 0;
+  while (c < M_per_pe) : (c += 1) {
+    y1_full[@as(i32, px) * @as(i32, M_per_pe) + c] = y1_local[c];
+  }
+
+  // === Phase 2: all-gather y1 across the row ===
+  allgather_step = 0;
+  run_allgather_step();
+  // x_done -> repeats allgather, then activates gemm2_task
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(gemm2,  gemm2_task_id);
+  @bind_local_task(x_done, x_task_id);
+
+  @export_symbol(W1_ptr, "W1");
+  @export_symbol(b1_ptr, "b1");
+  @export_symbol(W2_ptr, "W2");
+  @export_symbol(b2_ptr, "b2");
+  @export_symbol(x_ptr,  "x");
+  @export_symbol(y2_ptr, "y2");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

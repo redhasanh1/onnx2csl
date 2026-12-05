@@ -1,0 +1,48 @@
+// layout.csl — v0.8.1: 1x3 strip [west_edge, gemm_a_relu, gemm_b].
+//
+// gemm_b writes directly to the MEMCPYD2H_1 color (no east edge needed).
+
+param M_a: i16;  // gemm_a output dim (= gemm_b input dim)
+param K_a: i16;  // gemm_a input dim (input vector length)
+param M_b: i16;  // gemm_b output dim (final logits length)
+param MEMCPYH2D_DATA_1_ID: i16;
+param MEMCPYD2H_DATA_1_ID: i16;
+
+const Cin: color = @get_color(6);  // west_edge -> gemm_a
+const Cab: color = @get_color(7);  // gemm_a -> gemm_b
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = 3,
+  .height = 1,
+  .MEMCPYH2D_1 = MEMCPYH2D_DATA_1_ID,
+  .MEMCPYD2H_1 = MEMCPYD2H_DATA_1_ID,
+});
+
+layout {
+  @set_rectangle(3, 1);
+
+  @set_tile_code(0, 0, "memcpy_edge/west.csl", .{
+    .USER_IN_1 = Cin,
+    .memcpy_params = memcpy.get_params(0),
+  });
+
+  @set_tile_code(1, 0, "gemm_a_relu.csl", .{
+    .M = M_a,
+    .K = K_a,
+    .Cin = Cin,
+    .Cab = Cab,
+    .memcpy_params = memcpy.get_params(1),
+  });
+
+  @set_tile_code(2, 0, "gemm_b.csl", .{
+    .M = M_b,
+    .K = M_a,        // gemm_b's input dim is gemm_a's output dim
+    .Cab = Cab,
+    .memcpy_params = memcpy.get_params(2),
+  });
+
+  @export_name("W_a", [*]f32, true);
+  @export_name("b_a", [*]f32, true);
+  @export_name("W_b", [*]f32, true);
+  @export_name("b_b", [*]f32, true);
+}

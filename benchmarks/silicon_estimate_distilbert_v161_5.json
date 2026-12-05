@@ -1,0 +1,32 @@
+{
+  "build": "build_distilbert_v161",
+  "seq_len": 16,
+  "batch": 32,
+  "manifest_steps": 194,
+  "gemm_count": 38,
+  "gemm_batch_n_distribution": {
+    "1": 1,
+    "5": 6,
+    "8": 31
+  },
+  "launches_per_inference_v151_5": 640,
+  "launches_per_inference_v161_5": 134,
+  "launch_count_reduction_ratio": 4.776119402985074,
+  "launch_overhead_us": 10.0,
+  "compute_us": 9126.663529411764,
+  "dispatch_us_v151_5": 6400.0,
+  "dispatch_us_v161_5": 1340.0,
+  "single_inference_us_v151_5": 15526.663529411764,
+  "single_inference_us_v161_5": 10466.663529411764,
+  "single_inference_speedup_v161_5_vs_v151_5": 1.4834396353509585,
+  "cpu_b1_ort_ms": 19.19,
+  "cpu_b32_ort_ms": 19.08,
+  "latency_speedup_v161_5_vs_cpu": 1.8334400399970148,
+  "throughput_b32_sequential_ms": 334.93323294117647,
+  "throughput_b32_wafer_parallel_ms": 10.466663529411765,
+  "_assumptions": [
+    "LAUNCH_OVERHEAD_US = 10 us is a real-silicon estimate. simfab adds apptainer mount cost (~30 s) which v1.51.5's persistent pool amortizes within a session but the cold-call cost is still 10-100 us on real silicon depending on protocol.",
+    "Compute time uses per-kernel cycle measurements / 850 MHz. f16 batched Gemms reduce launch overhead but per-launch kernel time scales linearly with batch_n (kernel processes N rows internally, same total MACs).",
+    "Wafer-parallel batching (B inferences on disjoint PE clusters) is an architectural feature not yet wired (v1.7x). Sequential orchestrator processes batch elements one at a time."
+  ]
+}

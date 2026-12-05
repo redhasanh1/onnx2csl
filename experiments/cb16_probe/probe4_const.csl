@@ -1,0 +1,32 @@
+// Probe 4: cb16 as a comptime const usable in @fmach.
+// If this works, cb16 is useful for comptime-broadcast constants in
+// fused-multiply-adds (e.g. polynomial coefficients) at higher
+// precision than f16 literals.
+
+param memcpy_params;
+const D: i16 = 16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var x: [D] f16 align(16);
+var y: [D] f16 align(16);
+
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = D });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = D });
+
+// Comptime cb16 constants
+const c_cb: cb16 = @as(cb16, 1.5);
+
+fn main() void {
+  // Try fmach with a cb16 const as the scalar multiplier
+  @fmach(y_dsd, y_dsd, x_dsd, c_cb);
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(main);
+}

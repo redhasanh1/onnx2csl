@@ -1,0 +1,51 @@
+// mlp_block_multi_f16_layout.csl — width×1 fabric for multi-PE fused
+// MLP block. v1.65 Day 2.
+//
+// Single row of PEs. W1 + W2 row-sharded across width PEs; x replicated
+// via memcpy_h2d_rowbcast; y2 read back one slice per PE.
+
+param HIDDEN:    u16;
+param INTER:     u16;
+param M_per_pe:  u16;
+param M2_per_pe: u16;
+param width:     u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = width,
+  .height = 1
+});
+
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(width, 1);
+
+  var Px: u16 = 0;
+  while (Px < width) : (Px += 1) {
+    const memcpy_params = memcpy.get_params(Px);
+    const c2d_params = c2d.get_params(Px, 0, .{
+      .x_colors      = .{ @get_color(0),         @get_color(1) },
+      .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+      .y_colors      = .{ @get_color(4),         @get_color(5) },
+      .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+    });
+    @set_tile_code(Px, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy_params,
+      .c2d_params    = c2d_params,
+      .HIDDEN        = @as(i16, HIDDEN),
+      .INTER         = @as(i16, INTER),
+      .M_per_pe      = @as(i16, M_per_pe),
+      .M2_per_pe     = @as(i16, M2_per_pe),
+    });
+  }
+
+  @export_name("W1", [*]f16, true);
+  @export_name("b1", [*]f16, true);
+  @export_name("W2", [*]f16, true);
+  @export_name("b2", [*]f16, true);
+  @export_name("x",  [*]f16, true);
+  @export_name("y2", [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

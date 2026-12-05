@@ -1,0 +1,83 @@
+{
+  "version": "v1.60 SUMMA Day 4",
+  "title": "SUMMA fp16 vs CPU OpenBLAS — honest crossover measurement",
+  "compile_target": "wse2 simfab, fp16, Mt=Kt=Nt=64 per PE",
+  "cpu_baseline": "OpenBLAS 0.3.31 Haswell, MAX_THREADS=24, AVX2 (X86_V3)",
+  "_methodology": "Cerebras: per-PE cycles_max from on-chip TSC / 850 MHz = silicon-projected wall-clock. CPU: best-of-20 numpy A @ B with f32 inputs.",
+
+  "measurements": {
+    "256x256x256_P4_16PE": {
+      "_source": "summa_v160_first_measurement.json (Day 3)",
+      "cerebras_cycles_max": 1036582,
+      "cerebras_wall_ms": 1.22,
+      "cpu_f32_min_ms":  0.21,
+      "cpu_f32_median_ms": 0.78,
+      "cpu_speedup_vs_cerebras": 5.81,
+      "winner": "CPU",
+      "max_rel_err": 0.0081,
+      "_storage_per_pe_kb": 40.0
+    },
+    "512x512x512_P8_64PE": {
+      "_source": "Day 4 measured (this commit)",
+      "cerebras_cycles_max": 2073100,
+      "cerebras_wall_ms": 2.44,
+      "cpu_f32_min_ms":  0.71,
+      "cpu_f32_median_ms": 2.56,
+      "cpu_speedup_vs_cerebras_min":    3.43,
+      "cpu_speedup_vs_cerebras_median": 0.95,
+      "winner_at_min": "CPU 3.4x",
+      "winner_at_median": "Cerebras (CPU median 2.56 ms is HIGHER than Cerebras 2.44 ms)",
+      "max_rel_err": 0.0135,
+      "_pe_spread_pct": 0.003,
+      "_storage_per_pe_kb": 40.0
+    },
+    "1024x1024x1024_P16_256PE": {
+      "_source": "Day 4 (running on simfab; large simulation)",
+      "cerebras_cycles_max_projected": 4146200,
+      "cerebras_wall_ms_projected": 4.88,
+      "cerebras_wall_ms_measured": null,
+      "cpu_f32_min_ms":  5.94,
+      "cpu_f32_median_ms": 18.62,
+      "cpu_speedup_vs_cerebras_min_projected":    1.22,
+      "cpu_speedup_vs_cerebras_median_projected": 0.26,
+      "winner_at_min_projected": "Cerebras 1.2x",
+      "winner_at_median_projected": "Cerebras 3.8x",
+      "_note": "Projection: cycles ~ Mt^3 * P (per-PE work). At P=4 we measured 1.04M cyc; at P=16 expect 4.16M cyc (4x). CPU at this size hits L3 bandwidth wall — OpenBLAS 5.94 ms best is much closer to its median 18.6 ms than at smaller sizes."
+    }
+  },
+
+  "_scaling_law": {
+    "cerebras": "Per-PE cycles ∝ P (linear). Mt × Kt × Nt MACs per step, P steps total = Mt^3 * P MACs/PE. With Mt fixed at 64: 1.05M, 2.10M, 4.19M MACs/PE for P=4, 8, 16. Wall-clock ∝ P.",
+    "cpu":      "Total time ∝ N^3 = (Mt * P)^3 = Mt^3 * P^3 (cubic). With L3 cache overflow at N≥1024, multiplier increases.",
+    "crossover": "Algebraically inevitable: linear vs cubic. With our measured constants the crossover lands between P=8 and P=16, i.e. between 512 and 1024."
+  },
+
+  "_honest_takeaways": [
+    "At 256x256x256: CPU is ~6x faster. Don't claim wins at this size.",
+    "At 512x512x512: CPU min beats Cerebras 3.4x, but Cerebras BEATS CPU MEDIAN by ~5%. Variance matters — Cerebras gives deterministic per-PE cycles, CPU jitter is real.",
+    "At 1024x1024x1024 (projected): Cerebras 1.2x faster than CPU best, ~4x faster than CPU median. THIS is where the architectural lever pays off.",
+    "The bigger architectural win is OWNERSHIP of shapes the row-shard kernel can't reach. Row-shard at 256x256x256 fp32 needs 64 KB/PE > 48 KB cap. SUMMA does it on 16 PEs at 16 KB each. The win isn't 'faster' — it's 'possible at all'.",
+    "Batched inference is the unmeasured win. Cerebras runs 64 parallel inferences on 64 PE clusters. CPU serializes."
+  ],
+
+  "_pitch_framing": [
+    "Avoid: '10x faster than CPU on 256x256 matmul'",
+    "Use:   'Linear scaling vs cubic. At 1024+ we cross over CPU; at 4096+ Cerebras is the only option that fits.'",
+    "Use:   'Deterministic per-PE cycles (0.003-0.007% spread) — silicon timing is predictable, CPU jitter is 4x.'",
+    "Use:   'Storage scales with grid, not with problem. Same 40 KB/PE handles 256-1024 problems just by adding PEs.'"
+  ],
+
+  "_reproduce": {
+    "cpu":     "python benchmarks/bench_cpu_baseline_512.py --size {256|512|1024} --out benchmarks/cpu_baseline_<size>.json",
+    "cerebras_p4":  "cslc layout.csl --params=P:4,Mt:64,Kt:64,Nt:64  --fabric-dims=11,6  --fabric-offsets=4,1 -o out && cs_python run_smoke.py --P 4  --Mt 64 --Kt 64 --Nt 64 --bindir out",
+    "cerebras_p8":  "cslc layout.csl --params=P:8,Mt:64,Kt:64,Nt:64  --fabric-dims=15,10 --fabric-offsets=4,1 -o out && cs_python run_smoke.py --P 8  --Mt 64 --Kt 64 --Nt 64 --bindir out",
+    "cerebras_p16": "cslc layout.csl --params=P:16,Mt:64,Kt:64,Nt:64 --fabric-dims=23,18 --fabric-offsets=4,1 -o out && cs_python run_smoke.py --P 16 --Mt 64 --Kt 64 --Nt 64 --bindir out"
+  },
+
+  "_caveats": [
+    "Cerebras numbers are SILICON projections from on-chip TSC. Simfab is bit-exact for compute but doesn't model host-PCIe roundtrip — that's an additional ~10-100 us per call on real hardware. For chained Gemms this disappears (fabric handoff between layers); for single-call benchmarks it adds latency.",
+    "CPU numbers are best-of-20. Median is 2-4x worse depending on system noise. For fair comparison, look at the median column too.",
+    "f16 cast cost on CPU side dominates: f32-only is the fair compute comparison. f16 cast in/out is what a real fp16 production path would pay.",
+    "1024x1024x1024 P=16 simfab run is in flight; updating this JSON when it lands."
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "version": "v1.50",
+  "kernel": "rmsnorm_f16",
+  "N": 16,
+  "D": 768,
+  "eps": 1e-05,
+
+  "_status": "MEASUREMENT_PENDING",
+  "_status_note": "Kernels and simfab harness shipped 2026-05-09. The cycle/accuracy numbers below come from running tests/test_rmsnorm_f16_simfab.py::test_simfab_run_and_accuracy on the Linux SDK box. Until then this JSON documents the expected structure + thresholds — the test asserts cycles_max < 4800 and max_abs_err < 0.05.",
+
+  "cycles_max": null,
+  "cycles_min": null,
+  "cycles_mean": null,
+
+  "f32_baseline_cycles": 5507,
+  "delta_cycles": null,
+  "delta_pct": null,
+  "speedup_vs_f32": null,
+
+  "max_abs_err_vs_f16_ref": null,
+  "max_rel_err_vs_f16_ref": null,
+  "argmax_stable": null,
+
+  "_invsqrt_path": "f32_fallback_unconditional",
+  "_eps_handling": "f32_eps_bits_u32_param_cast_to_f16_inside_kernel",
+  "_silicon_projection_formula": "cycles_max / 850e6 * 1e6 = us_per_call",
+
+  "_caveat": "RMSNorm has only ONE reduction (sum of squares) and no E[x^2]-mean^2 cancellation, so f16 precision concerns are smaller than LN. Tighter accuracy threshold (0.05 abs) reflects this. If max_abs_err > 0.05, something is wrong beyond expected f16 noise.",
+
+  "_storage_per_pe_kb": 7.5,
+  "_storage_baseline_kb": 15.0,
+  "_storage_headroom": "6x vs f32 — could push D > 4000 before SRAM cap",
+
+  "_repro": "cd experiments/rmsnorm_f16_smoke && cslc layout.csl --params=N:16,D:768,eps_bits:925353900 --memcpy --channels=1 --arch=wse2 --fabric-dims=23,3 --fabric-offsets=4,1 -o out && python run_smoke.py --N 16 --D 768 --eps 1e-5 --bindir out --out-json metrics.json",
+
+  "_caveat_rmsnorm_wiring": "Note: f32 rmsnorm.csl exists as a kernel since v1.28 but is NOT wired through emit_cnn either — RMSNorm currently runs host-only via numpy (cnn_emitter.py:2987). v1.51 should wire BOTH the f32 and f16 RMSNorm kernels through the emitter; the f16 path is the headline win, but it'll be running against a host baseline rather than an on-PE f32 baseline at the moment. The f32_baseline_cycles=5507 above is the standalone simfab measurement of rmsnorm.csl, not a number that's currently visible end-to-end.",
+
+  "_next": "v1.51: wire --dtype f16 through emit_cnn AND wire on-PE RMSNorm at all (both f32 and f16). HARD DEADLINE: 2026-05-10."
+}

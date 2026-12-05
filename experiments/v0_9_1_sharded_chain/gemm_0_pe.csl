@@ -1,0 +1,113 @@
+// gemm_0_pe.csl — one PE in the row-sharded first Gemm.
+//
+// All Gemm_0 PEs receive x[K] via the same Cx color (router fans the wavelets
+// to RAMP at this PE AND forwards EAST to the next Gemm_0 PE). Each PE owns
+// rows_per_pe rows of W (column-major shard) and computes its slice of
+// y_a[rows_per_pe] = (W_a_local @ x + b_local) clamped at 0 (fused ReLU).
+// Result is streamed out on Ch (this PE's outbound color) toward gemm_1.
+//
+// `forward_x_east` (param) controls whether this PE participates in the
+// WEST->EAST fanout of x. The last Gemm_0 PE in the row sets it to false
+// because there's no further Gemm_0 PE to receive x.
+
+param memcpy_params;
+param M:    i16;     // rows of W on this PE (== rows_per_pe)
+param K:    i16;     // input dim
+param Cx:   color;   // x arrives on this color from west
+param Ch:   color;   // y slice leaves on this color toward gemm_1
+param Ch_peer: color; // upstream gemm_0 PE's outbound (we may need to forward it east)
+param forward_x_east: bool;     // true on all but the last gemm_0 PE
+param forward_peer_h_east: bool; // true if a previous gemm_0 PE's Ch_peer must pass through us
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const recv_x_iq:  input_queue  = @get_input_queue(2);
+const send_h_oq:  output_queue = @get_output_queue(3);
+
+const recv_x_task_id: data_task_id =
+  if      (@is_arch("wse2")) @get_data_task_id(Cx)
+  else if (@is_arch("wse3")) @get_data_task_id(recv_x_iq);
+
+// Avoid collision with data_task_ids derived from Cx/Ch (= color number on WSE-2).
+const send_y_task_id: local_task_id = @get_local_task_id(17);
+
+var W: [@as(i32, M) * @as(i32, K)]f32;
+var b: [M]f32;
+var y = @zeros([M]f32);
+
+var W_ptr: [*]f32 = &W;
+var b_ptr: [*]f32 = &b;
+
+var W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M });
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = M });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = M });
+
+const Ch_out_dsd = @get_dsd(fabout_dsd,
+  if (@is_arch("wse3")) .{
+    .extent = M,
+    .output_queue = send_h_oq,
+  } else .{
+    .fabric_color = Ch,
+    .extent = M,
+    .output_queue = send_h_oq,
+  });
+
+var num_recv_x: i16 = 0;
+
+task recv_x_task(x_val: f32) void {
+  if (num_recv_x == 0) {
+    var i: i16 = 0;
+    while (i < M) : (i += 1) {
+      y[i] = 0.0;
+    }
+    W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M });
+  }
+
+  @fmacs(y_dsd, y_dsd, W_col_dsd, x_val);
+  W_col_dsd = @increment_dsd_offset(W_col_dsd, M, f32);
+  num_recv_x += 1;
+  if (num_recv_x == K) {
+    @activate(send_y_task_id);
+  }
+}
+
+task send_y_task() void {
+  @fadds(y_dsd, y_dsd, b_dsd);
+
+  // Fused ReLU.
+  var i: i16 = 0;
+  while (i < M) : (i += 1) {
+    if (y[i] < 0.0) {
+      y[i] = 0.0;
+    }
+  }
+
+  @fmovs(Ch_out_dsd, y_dsd, .{ .async = true });
+  num_recv_x = 0;
+}
+
+comptime {
+  @bind_data_task(recv_x_task, recv_x_task_id);
+  @bind_local_task(send_y_task, send_y_task_id);
+
+  // Cx routing depends on whether this PE forwards east.
+  if (forward_x_east) {
+    @set_local_color_config(Cx, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP, EAST }}});
+  } else {
+    @set_local_color_config(Cx, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP }}});
+  }
+
+  // Ch (our outbound) always RAMP -> EAST.
+  @set_local_color_config(Ch, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST }}});
+
+  // Optionally pass an upstream peer's outbound through us (WEST -> EAST).
+  if (forward_peer_h_east) {
+    @set_local_color_config(Ch_peer, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST }}});
+  }
+
+  @initialize_queue(recv_x_iq, .{ .color = Cx });
+  @initialize_queue(send_h_oq, if (@is_arch("wse3")) .{ .color = Ch } else .{});
+
+  @export_symbol(W_ptr, "W_0");
+  @export_symbol(b_ptr, "b_0");
+}

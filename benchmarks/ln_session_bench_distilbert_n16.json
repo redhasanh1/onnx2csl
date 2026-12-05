@@ -1,0 +1,51 @@
+{
+  "session": {
+    "mode": "session",
+    "num_lns": 3,
+    "ready_ms": 1740.7772650476545,
+    "run_total_ms": 81904.7066840576,
+    "shutdown_ms": 116.26867589075118,
+    "per_call": [
+      {
+        "idx": 0,
+        "wall_ms": 26395.227591041476,
+        "child_wall_ms": 26393.78768298775,
+        "cycles_max": 9366,
+        "cycles_min": 9365
+      },
+      {
+        "idx": 1,
+        "wall_ms": 27403.051424073055,
+        "child_wall_ms": 27402.83070493024,
+        "cycles_max": 9366,
+        "cycles_min": 9365
+      },
+      {
+        "idx": 2,
+        "wall_ms": 28077.67132401932,
+        "child_wall_ms": 28077.419190085493,
+        "cycles_max": 9366,
+        "cycles_min": 9365
+      }
+    ]
+  },
+  "baseline": {
+    "mode": "baseline",
+    "num_lns": 3,
+    "run_total_ms": 89542.87481110077,
+    "per_call": [
+      {
+        "idx": 0,
+        "wall_ms": 29816.639924887568
+      },
+      {
+        "idx": 1,
+        "wall_ms": 29702.676645945758
+      },
+      {
+        "idx": 2,
+        "wall_ms": 30022.032403037883
+      }
+    ]
+  }
+}

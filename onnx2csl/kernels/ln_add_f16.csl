@@ -1,0 +1,113 @@
+// ln_add_f16.csl — fused (Add + LayerNorm), FP16. v1.65 Day 11.
+//
+// y = LayerNorm(x + residual, gamma, beta, eps)
+//
+// One launch instead of two (separate Add kernel + LN kernel). The
+// initial @faddh(x_dsd, x_dsd, residual_dsd) folds residual into x in
+// place; the rest of the kernel is byte-identical to layernorm_f16.csl
+// (DSD-vectorized identity from v1.19, ported to f16 in v1.50):
+//
+//   mean  = sum(x_sum) / D
+//   var   = E[x_sum^2] - mean^2
+//   denom = invsqrt(var + eps)
+//   y     = x_sum*(gamma*denom) + (beta - mean*denom*gamma)
+//
+// where x_sum is the in-place x + residual.
+//
+// Storage per PE at D=768: 8 * 768 * 2 = 12 KB / 48 KB SRAM
+//   (LN was 7 arrays = 10.5 KB; +1 array for residual input).
+//
+// Cycle cost vs separate Add+LN: one extra @faddh body over D elements.
+// Eliminates one full kernel-launch roundtrip from the host.
+
+param memcpy_params;
+
+param D: i16;
+param eps_bits: u32;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var x:            [D]f16 align(16);
+var residual:     [D]f16 align(16);
+var gamma:        [D]f16 align(16);
+var beta:         [D]f16 align(16);
+var y:            [D]f16 align(16);
+var scratch:      [D]f16 align(16);
+var scaled_gamma: [D]f16 align(16);
+var scaled_beta:  [D]f16 align(16);
+
+var x_ptr:        [*]f16 = &x;
+var residual_ptr: [*]f16 = &residual;
+var gamma_ptr:    [*]f16 = &gamma;
+var beta_ptr:     [*]f16 = &beta;
+var y_ptr:        [*]f16 = &y;
+
+const inv_D: f16 = @as(f16, 1.0 / @as(f32, D));
+const eps_f32: f32 = @bitcast(f32, eps_bits);
+const eps:     f16 = @as(f16, eps_f32);
+
+const x_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &x,            .extent = D });
+const residual_dsd     = @get_dsd(mem1d_dsd, .{ .base_address = &residual,     .extent = D });
+const y_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &y,            .extent = D });
+const gamma_dsd        = @get_dsd(mem1d_dsd, .{ .base_address = &gamma,        .extent = D });
+const beta_dsd         = @get_dsd(mem1d_dsd, .{ .base_address = &beta,         .extent = D });
+const scratch_dsd      = @get_dsd(mem1d_dsd, .{ .base_address = &scratch,      .extent = D });
+const scaled_gamma_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scaled_gamma, .extent = D });
+const scaled_beta_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &scaled_beta,  .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Step 0 (NEW vs layernorm_f16): in-place fold x = x + residual.
+  // x is unused after this fold; residual is read once and dropped.
+  @faddh(x_dsd, x_dsd, residual_dsd);
+
+  // Steps 1-8: identical to layernorm_f16.csl operating on the in-place
+  // x_sum = (x + residual).
+  var sum_x: f16 = @as(f16, 0.0);
+  @faddh(&sum_x, sum_x, x_dsd);
+  const mean: f16 = sum_x * inv_D;
+
+  @fmulh(scratch_dsd, x_dsd, x_dsd);
+
+  var sum_xx: f16 = @as(f16, 0.0);
+  @faddh(&sum_xx, sum_xx, scratch_dsd);
+  const e_xx: f16 = sum_xx * inv_D;
+  const variance: f16 = e_xx - mean * mean;
+
+  const var_plus_eps_f32: f32 = @as(f32, variance + eps);
+  const denom: f16 = @as(f16, math.invsqrt_f32(var_plus_eps_f32));
+
+  @fmulh(scaled_gamma_dsd, gamma_dsd, denom);
+
+  const neg_mean_denom: f16 = -mean * denom;
+  @fmach(scaled_beta_dsd, beta_dsd, gamma_dsd, neg_mean_denom);
+
+  @fmulh(scratch_dsd, x_dsd, scaled_gamma_dsd);
+
+  @faddh(y_dsd, scaled_beta_dsd, scratch_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr,        "x");
+  @export_symbol(residual_ptr, "residual");
+  @export_symbol(gamma_ptr,    "gamma");
+  @export_symbol(beta_ptr,     "beta");
+  @export_symbol(y_ptr,        "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

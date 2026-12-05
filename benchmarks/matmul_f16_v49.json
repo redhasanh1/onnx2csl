@@ -1,0 +1,20 @@
+{
+  "version": "v1.49",
+  "kernel": "matmul_f16",
+  "N": 8,
+  "K": 64,
+  "M": 128,
+  "cycles_max": 6772,
+  "v1_39_f32_baseline": 20589,
+  "delta_cycles": -13817,
+  "delta_pct": -67.1,
+  "speedup_vs_f32": 3.0403130537507383,
+  "max_abs_err_vs_f16_ref": 0.0006090998649597168,
+  "max_rel_err_vs_f16_ref": 0.07028070837259293,
+  "_per_mac_cyc": "f32: 20589/4096 = 2.51 cyc/MAC. f16: 6772/4096 = 1.65 cyc/MAC. Hardware theoretical floor is 0.5 (f32, 2 fmacs/cycle) and 0.25 (f16, 4 fmach/cycle). Both still have headroom from loop overhead.",
+  "_why_3x_not_2x": "Both fp16 FMA throughput (4 fmach/cycle vs 2 fmacs/cycle = 2x) AND halved memory bandwidth pressure on the K-row reads contribute. f16 storage is 2 bytes/element vs 4 = half the data movement per FMA.",
+  "_accuracy": "Reference is f16(A) @ f16(B) computed in f32 (apples-to-apples since inputs convert to f16 before the kernel). 6e-4 abs err is fp16 precision noise after K=64 accumulations. Argmax-stable for transformer downstream ops.",
+  "_silicon_projection": "6772 / 850 MHz = 7.97 us/call at the BERT-base attention-head shape. f32 was 24.22 us. f16 saves ~16 us/call.",
+  "_caveat": "matmul has no polynomial constants — clean dynamic A@B where f16 precision concerns don't apply. Erf/Softmax/fused_attention DO have coefficients spanning 8 orders of magnitude (a0~1 down to a9~7e-8) which would underflow in IEEE f16. Mixed-precision design needed for those: keep coefficient broadcasts in f32, activation buffers in f16, cast at kernel boundaries.",
+  "_next": "v1.50: f16 LayerNorm + RMSNorm (only mid-range data, no polynomial coefficients — same pattern as gemm_fp16). v1.51+: mixed-precision Erf/Softmax/fused_attention."
+}

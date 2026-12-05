@@ -1,0 +1,44 @@
+// erf_layout.csl — 1xN PE strip, one PE per token. v1.31.
+
+param N: i16;        // seq_len (number of tokens)
+param D: i16;        // d_model (feature size per token)
+
+param c1_bits:  u32;
+param c3_bits:  u32;
+param c5_bits:  u32;
+param c7_bits:  u32;
+param c9_bits:  u32;
+param c11_bits: u32;
+
+comptime {
+  @comptime_assert(N >= 1);
+  @comptime_assert(D >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = N,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(N, 1);
+
+  for (@range(i16, N)) |t| {
+    @set_tile_code(t, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(t),
+      .D = D,
+      .c1_bits  = c1_bits,
+      .c3_bits  = c3_bits,
+      .c5_bits  = c5_bits,
+      .c7_bits  = c7_bits,
+      .c9_bits  = c9_bits,
+      .c11_bits = c11_bits,
+    });
+  }
+
+  @export_name("x", [*]f32, true);   // [N, D] per-token activations
+  @export_name("y", [*]f32, true);   // [N, D] outputs
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

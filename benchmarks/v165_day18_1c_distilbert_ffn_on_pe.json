@@ -1,0 +1,101 @@
+{
+  "version": "v1.65 Day 18 #1c (Phases 1 + 1b + 2 + 3)",
+  "experiment": "DistilBERT FFN routes through on-PE 2D MLP kernel with GELU activation",
+  "_status": "SHIPPED. Real DistilBERT now emits 6 FusedMlp steps, each targeting kernel_kind=fused_mlp_2d activation=gelu at 32x32=1024 PE grid with the v1.65 Day 10 polynomial GELU coefficients baked in. End-to-end ONNX -> parser fold -> emit_cnn -> persistent driver pool -> on-PE GELU 2D kernel.",
+
+  "_question": "Day 17 #1b emitted DistilBERT with 12 FusedLnAdd + 7 GELU + 2 LN on-PE, but the 6 FFN blocks went through legacy single-row Gemm because the parser fold required ReLU between Gemms (DistilBERT uses GELU). Can we route DistilBERT's FFN through the 2D MLP kernel?",
+  "_answer": "Yes. Took 4 commits, all today. The result: every FFN block in real DistilBERT now targets the 1024-PE 2D fused MLP kernel with inline polynomial GELU.",
+
+  "phases": {
+    "phase_1_parser_fold": {
+      "commit": "6058c8e",
+      "what": "Extended _detect_mlp_pattern to accept GeluLayer as the inner activation when allow_gelu=True. FusedMlpLayer gained activation field ('relu' or 'gelu'). CLI --fused-mlp-allow-gelu flag.",
+      "where_it_helped": "Synthetic Gemm-GELU-Gemm ONNX folds. Real DistilBERT didn't (next phase)."
+    },
+    "phase_1b_coalescer": {
+      "commit": "ddc9b3a",
+      "what": "_coalesce_gemm_add_bias pre-pass absorbs Gemm(bias=0)+Add(constant) into Gemm(bias). DistilBERT/BERT/GPT ONNXes split nn.Linear into MatMul+Add(bias); this restores the canonical Gemm-with-bias form so the 3-layer fold catches the FFN pattern.",
+      "where_it_helped": "Real DistilBERT now folds 6 FFN blocks as FusedMlp(activation='gelu'). Manifest went from 38 Gemm + 7 GELU steps to 26 Gemm + 6 FusedMlp + 1 standalone GELU."
+    },
+    "phase_2_gelu_kernel": {
+      "commit": "d669e97",
+      "what": "onnx2csl/kernels/mlp_block_2d_f16_gelu.csl: mirror of the Day 16 ReLU 2D kernel with the inner @fmaxh(0.0) replaced by inline polynomial GELU (degree-7, same coefficients as Day 10 gelu_f16.csl). Plus the matching layout file.",
+      "verified_simfab_at_2x2_tiny": {
+        "shape": "H=16 I=32 B=4 P_row=2 P_col=2",
+        "cycles_max": 18048,
+        "max_abs_err_vs_numpy_GELU_exact": 1.22e-4,
+        "verdict": "PASS"
+      },
+      "_cycle_overhead_vs_relu_variant": "+8,143 cyc at 2x2 (18,048 vs 9,905). The polynomial GELU body adds ~D Horner steps in f32; matches Day 10 standalone gelu_f16's 5,852 cyc at D=64."
+    },
+    "phase_3_emit_dispatch": {
+      "commit": "64fba9c",
+      "what": "_emit_fused_mlp_2d_layer reads layer.activation: ReLU path uses Day 16 kernel files, GELU path uses Phase 2 kernel files + appends the 8 polynomial coefficient bits to commands.sh. meta.activation field added. Orchestrator's host-promotion was relaxed: when kernel_kind=fused_mlp_2d, the kernel handles both activations, so no force-host.",
+      "where_it_helped": "Real DistilBERT emit now produces 6 fused_mlp_*/ dirs each with activation='gelu' in meta + correct cslc params in commands.sh."
+    }
+  },
+
+  "real_distilbert_pipeline": {
+    "model": "public_models/distilbert_simp.onnx",
+    "command": "python -m onnx2csl ... --fused-mlp-on-pe --fused-mlp-2d-on-pe --fused-mlp-2d-batch 16 --fused-mlp-allow-gelu --layernorm-on-pe --layernorm-seq-len 16 --ln-add-on-pe --gelu-on-pe --gelu-shape 16,768",
+    "manifest_op_counts": {
+      "Gemm":         26,
+      "Reshape":      26,
+      "Transpose":    24,
+      "MatMul":       12,
+      "FusedLnAdd":   12,
+      "Softmax":       6,
+      "FusedMlp":      6,
+      "Div":           6,
+      "Where":         6,
+      "LayerNorm":     2,
+      "Expand":        2,
+      "Gather":        1,
+      "Add":           1,
+      "Equal":         1,
+      "Gelu":          1
+    },
+    "on_pe_step_counts": {
+      "FusedMlp":     6,
+      "FusedLnAdd":  12,
+      "Gelu":         1,
+      "LayerNorm":    2,
+      "Gather":       1
+    },
+    "fused_mlp_per_step_meta": {
+      "op":            "FusedMlp",
+      "kernel_kind":   "fused_mlp_2d",
+      "activation":    "gelu",
+      "in_dim":        768,
+      "inter_dim":     3072,
+      "out_dim":       768,
+      "B":             16,
+      "P_row":         32,
+      "P_col":         32,
+      "H_per_pe":      24,
+      "I_per_pe":      96,
+      "dtype":         "fp16"
+    }
+  },
+
+  "_what_this_unlocks": [
+    "Real DistilBERT inference now has full on-PE coverage of the v1.65 sprint's kernels: 12 FusedLnAdd + 6 FusedMlp(GELU) + 2 LN + 1 standalone GELU + embedding gather. The remaining host-fallback ops are MatMul (Q@K^T, P@V) + Softmax + Div/Where (attention mask) + Transpose/Reshape.",
+    "The 6 FFN blocks are the biggest single Gemm-pair in any transformer; routing them through the 2D MLP kernel eliminates 12 host kernel-launch roundtrips per forward pass (vs the Day 17 #1b path).",
+    "Per-FFN-block cycles at silicon: ~25-30 us projected from the 2x2 simfab data + Day 16-4 scaling trajectory."
+  ],
+
+  "_caveats": [
+    "Full simfab at 32x32 = 1024 PEs is impractical on this dev box (Day 16-4 abandoned the same shape at >20min). The kernel + emit chain is structurally correct; cycle-count validation lives on silicon.",
+    "The Phase 2 GELU kernel ADDS ~8K cycles per FFN block over the ReLU variant. At DistilBERT scale (H=768 I=3072) the Gemm body dominates so the relative GELU overhead is small (~10-15%), but the absolute number is still real.",
+    "Polynomial GELU is valid on [-4, 4]; outside that range outputs are wrong. For post-LN FFN-up inputs in DistilBERT, |x| > 4 is rare but possible. No clamp yet — Day 19+ work.",
+    "Single-consumer guard on the Gemm+Add coalescer may miss FFN patterns where the Gemm output is also consumed by a Where/Mask op. DistilBERT's standard FFN doesn't hit that; some attention-bias variants might."
+  ],
+
+  "_next": [
+    "Wall-time measurement at DistilBERT scale: compile + simfab one FFN block, time end-to-end via the pool. Same shape as the Day 8 fused MLP measurement.",
+    "Pool _load_fused_mlp_2d_fp16 needs to handle the GELU kernel's same symbol set (it does — symbols are identical to the ReLU variant) but verify by routing a synthetic FFN with --fused-mlp-allow-gelu through the pool.",
+    "Add a structural test that confirms emit_cnn picks the right kernel files based on activation."
+  ],
+
+  "_repro": "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --fused-mlp-on-pe --fused-mlp-2d-on-pe --fused-mlp-2d-batch 16 --fused-mlp-allow-gelu --layernorm-on-pe --layernorm-seq-len 16 --ln-add-on-pe --gelu-on-pe --gelu-shape 16,768 --output build/"
+}

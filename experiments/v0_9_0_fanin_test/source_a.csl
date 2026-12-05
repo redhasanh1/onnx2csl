@@ -1,0 +1,34 @@
+// source_a.csl — PE (0,0). Sends 4 hardcoded f32 EAST on color Ca.
+
+param memcpy_params;
+param Ca: color;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const out_oq: output_queue = @get_output_queue(2);
+const main_task_id: local_task_id = @get_local_task_id(8);
+
+var data: [4]f32 = [4]f32 { 1.0, 2.0, 3.0, 4.0 };
+const data_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &data, .extent = 4 });
+
+const out_dsd = @get_dsd(fabout_dsd,
+  if (@is_arch("wse3")) .{
+    .extent = 4,
+    .output_queue = out_oq,
+  } else .{
+    .fabric_color = Ca,
+    .extent = 4,
+    .output_queue = out_oq,
+  });
+
+task main_task() void {
+  @fmovs(out_dsd, data_dsd, .{ .async = true });
+}
+
+comptime {
+  @bind_local_task(main_task, main_task_id);
+  @activate(main_task_id);
+
+  @set_local_color_config(Ca, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST }}});
+  @initialize_queue(out_oq, if (@is_arch("wse3")) .{ .color = Ca } else .{});
+}

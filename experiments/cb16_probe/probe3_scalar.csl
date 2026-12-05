@@ -1,0 +1,29 @@
+// Probe 3: scalar cb16 accumulator with f16 DSD reduction.
+// This is the surgical use case: keep f16 storage, use cb16 for the
+// reduction scalar to preserve mantissa bits across N adds.
+
+param memcpy_params;
+const D: i16 = 16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var x: [D] f16 align(16);
+var y_sum: [1] f16 align(16);  // export the reduction result
+
+var x_ptr:    [*]f16 = &x;
+var y_sum_ptr: [*]f16 = &y_sum;
+
+const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = D });
+
+fn main() void {
+  // Try: cb16 scalar accumulator + f16 DSD reduction
+  var acc_cb: cb16 = @as(cb16, 0.0);
+  @faddh(&acc_cb, acc_cb, x_dsd);
+  y_sum[0] = @as(f16, acc_cb);
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr,     "x");
+  @export_symbol(y_sum_ptr, "y_sum");
+  @export_symbol(main);
+}

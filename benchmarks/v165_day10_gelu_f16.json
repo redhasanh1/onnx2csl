@@ -1,0 +1,54 @@
+{
+  "version": "v1.65 Day 10",
+  "experiment": "On-PE polynomial GELU kernel (mixed-precision)",
+  "_status": "MEASURED. cycles_max=5852 @ D=64, max_abs_err=9.9e-4 (well under 1e-2 argmax-stable bar).",
+
+  "_question": "Can GELU run on-PE so transformer FFN's GELU pass doesn't host-roundtrip? What's the accuracy/cycle tradeoff?",
+  "_answer": "Yes. Degree-7 polynomial of Q(u)=erf(sqrt(u)/sqrt(2))/sqrt(u), assembled as GELU(x) = 0.5*x + 0.5*x^2 * Q(x^2). Polynomial design accuracy: 6.14e-4 max_abs_err on [-4, 4]. On-simfab measured: 9.9e-4 (extra 4e-4 from fp16 I/O quantization). cycles=5852 at D=64 = 6.88 us silicon @850MHz.",
+
+  "design": {
+    "decomposition": "GELU(x) = 0.5*x + 0.5*x*erf(x/sqrt(2))  where the right term is EVEN in x",
+    "polynomial_target": "Q(u) where u = x*x; Q(u) = erf(sqrt(u)/sqrt(2)) / sqrt(u); Q(0) = sqrt(2/pi) ~ 0.7979",
+    "fit_range": "u in [0, 16] (x in [-4, 4])",
+    "fit_degree": 7,
+    "fit_max_abs_err_theoretical": 6.14e-4,
+    "kernel_assembly": [
+      "1. cast f16 input to f32 internal",
+      "2. xsq = x * x (DSD vector multiply)",
+      "3. Horner Q(xsq) via 7 fmuls + 6 fadds (init at q7 scalar via fmacs)",
+      "4. multiply acc by xsq, then by 0.5",
+      "5. final y = 0.5*x + acc, cast back to f16"
+    ],
+    "_why_mixed_precision": [
+      "q7 coefficient is ~4e-9 — subnormal in f16, would flush to zero",
+      "Same pattern as erf_f16, softmax_f16: f16 I/O + f32 polynomial body"
+    ]
+  },
+
+  "measured_simfab": {
+    "shape": "N=1 PE, D=64 vector length",
+    "cycles_max": 5852,
+    "silicon_us": 6.88,
+    "max_abs_err": 9.91e-4,
+    "mean_abs_err": 2.19e-4,
+    "scaled_abs_err": 2.61e-4,
+    "correctness_pass": true,
+    "bar": "max_abs_err < 1e-2 (argmax-stable for downstream Softmax / classification)"
+  },
+
+  "_what_this_unlocks": [
+    "Transformer FFN GELU runs on-PE instead of host-roundtripping. BERT, GPT, ViT all use GELU. Removes 1 host pass per FFN block.",
+    "Pipeline consistency: --dtype fp16 now applies to GELU too. Previously GELU stayed on host.",
+    "Combined with v1.65 fused MLP (Gemm+ReLU+Gemm in one launch): on-PE GELU could feed into a future fused-MLP-with-GELU kernel variant for full-FFN-on-PE."
+  ],
+
+  "_caveats": [
+    "Polynomial diverges outside [-4, 4]. Kernel does NOT clamp inputs. For transformer FFN after LayerNorm, |x| > 4 is rare but possible — outliers will get wrong GELU values (polynomial extrapolation). Day 11+ could add a clamp; ~2 cyc/element overhead.",
+    "Mean abs err (2.2e-4) is well below max abs err — most outputs are very accurate; the 1e-3 worst case happens at large |x| approaching the design boundary.",
+    "Not wired through emit_cnn yet. --gelu-on-pe flag + parser dispatch is the next step (small follow-up commit)."
+  ],
+
+  "_repro": "WSL: cp gelu_f16{,_layout}.csl to /tmp/d10; cslc layout.csl --params=N:1,D:64,q0_bits:1061961879,q1_bits:3188192363,q2_bits:1017172652,q3_bits:3138365315,q4_bits:960060539,q5_bits:3072321092,q6_bits:883021198,q7_bits:2978959616 --memcpy --channels=1 --arch=wse2 --fabric-dims=8,3 --fabric-offsets=4,1 -o out; cs_python run_smoke.py --N 1 --D 64 --bindir out. Expected: cycles ~5852, max_abs_err ~1e-3.",
+
+  "_next": "Wire --gelu-on-pe through emit_cnn (small follow-up). Day 11: fused LayerNorm + residual Add. Day 12+: Gather on-PE."
+}

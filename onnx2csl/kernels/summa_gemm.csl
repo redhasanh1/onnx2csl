@@ -1,0 +1,174 @@
+// summa_gemm.csl — SUMMA matrix multiplication on a P x P PE grid. v1.60.
+//
+// Day 1 port of the SDK reference at
+//   .sdk-ref/examples/benchmarks/gemm-collectives_2d/pe.csl
+//
+// Algorithm (per PE, P iterations):
+//     for step in 0..P:
+//         if px == step: broadcast A_tile to row neighbors
+//         else:          receive A from row broadcaster into A_buffer
+//         if py == step: broadcast B_tile to col neighbors
+//         else:          receive B from col broadcaster into B_buffer
+//         Ap = (px == step) ? &A_tile : &A_buffer
+//         Bp = (py == step) ? &B_tile : &B_buffer
+//         C_tile += Ap * Bp                      // local Mt x Kt x Nt gemm
+//
+// Synchronization: compute_task is gated by both x_done and y_done. After
+// local compute, increment step and tail-recurse main() until step == P,
+// then activate EXIT.
+//
+// Storage budget per PE under f32:
+//   A_tile + A_buffer = 2 * Mt * Kt * 4 B
+//   B_tile + B_buffer = 2 * Kt * Nt * 4 B
+//   C_tile            = Mt * Nt * 4 B
+//
+// Day 1 notes:
+//   - This is a near-verbatim port of the reference. The local compute
+//     loop (lines starting "var A_dsd = @get_dsd(...)" below) is the
+//     same DSD pattern we use elsewhere — it produces the right answer,
+//     not the optimal cycle count. Day 2/3 will profile and tune.
+//   - Profiling: tsc_start at first main() entry, tsc_end at EXIT
+//     activation. Day 2 may add per-step checkpoints (after each of the
+//     P broadcast+compute rounds) for phase breakdown.
+
+param c2d_params;
+param memcpy_params;
+
+// Per-PE matrix dimensions
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+
+// Task IDs (must dodge the memcpy reservation; see layout.csl header)
+const EXIT:            local_task_id = @get_local_task_id(12);
+const compute_task_id: local_task_id = @get_local_task_id(13);
+const x_task_id:       local_task_id = @get_local_task_id(14);
+const y_task_id:       local_task_id = @get_local_task_id(15);
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+const mpi_y = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.y,
+    .queues = [2]u16{3, 5},
+    .dest_dsr_ids = [1]u16{2},
+    .src0_dsr_ids = [1]u16{2},
+    .src1_dsr_ids = [1]u16{2}
+});
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const P = @get_rectangle().width;
+
+// Per-PE home tiles (column-major)
+var A_tile = @zeros([Mt * Kt]f32);
+var B_tile = @zeros([Kt * Nt]f32);
+var C_tile = @zeros([Mt * Nt]f32);
+
+// Receive buffers for in-flight broadcasts
+var A_buffer = @zeros([Mt * Kt]f32);
+var B_buffer = @zeros([Kt * Nt]f32);
+
+var ptr_A: [*]f32 = &A_tile;
+var ptr_B: [*]f32 = &B_tile;
+var ptr_C: [*]f32 = &C_tile;
+
+// Profiler buffers (project convention; matches our other on-PE kernels).
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var px: u16;
+var py: u16;
+var step: u16 = 0;
+
+task x_done() void {
+  @activate(compute_task_id);
+}
+
+task y_done() void {
+  @unblock(compute_task_id);
+}
+
+fn main() void {
+  @assert(step < P);
+
+  // The first time through we initialize the collectives and capture
+  // the start timestamp. Subsequent main() invocations are tail
+  // recursions from compute() — keep the init guard.
+  if (step == 0) {
+    timestamp.enable_tsc();
+    timestamp.get_timestamp(&tsc_start);
+    mpi_x.init();
+    mpi_y.init();
+    px = mpi_x.pe_id;
+    py = mpi_y.pe_id;
+  }
+
+  // Communicate along both rows and columns.
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  const Bp = if (py == step) &B_tile  else &B_buffer;
+  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), Mt * Kt, x_task_id);
+  mpi_y.broadcast(step, @ptrcast([*]u32, Bp), Kt * Nt, y_task_id);
+}
+
+task compute() void {
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  const Bp = if (py == step) &B_tile  else &B_buffer;
+
+  // Local Mt x Kt x Nt gemm: C_tile += Ap * Bp.
+  // A and B are column-major, so A_dsd walks one column of A
+  // (Mt elements) per outer-k iteration, and we sweep all Nt columns
+  // of C per k.
+  var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+  A_dsd = @set_dsd_base_addr(A_dsd, Ap);
+
+  for (@range(i16, Kt)) |k| {
+    var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+
+    for (@range(i16, Nt)) |j| {
+      const b = Bp.*[j * Kt + k];
+      @fmacs(C_dsd, C_dsd, A_dsd, b);
+      C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
+    }
+    A_dsd = @increment_dsd_offset(A_dsd, Mt, f32);
+  }
+
+  step += 1;
+  @block(compute_task_id);
+
+  if (step != P) {
+    main();
+  } else {
+    timestamp.get_timestamp(&tsc_end);
+    timestamp.disable_tsc();
+    @activate(EXIT);
+  }
+}
+
+task f_exit() void {
+  // Required by memcpy: every PE must unblock the cmd stream so the
+  // host's launch() returns.
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(compute, compute_task_id);
+  @bind_local_task(x_done, x_task_id);
+  @bind_local_task(y_done, y_task_id);
+  @block(compute_task_id);
+
+  @export_symbol(ptr_A, "A");
+  @export_symbol(ptr_B, "B");
+  @export_symbol(ptr_C, "C");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

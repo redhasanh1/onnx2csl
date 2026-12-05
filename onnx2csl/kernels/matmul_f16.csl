@@ -1,0 +1,76 @@
+// matmul_f16.csl — on-PE dynamic MatMul, FP16 variant. v1.49.
+//
+// Same structure as matmul.csl but storage and arithmetic are f16.
+// WSE-2 datapath does 4 fmach/cycle vs 2 fmacs/cycle, so the FMA
+// portion should hit ~2x throughput. This file is the f16 research
+// test — does the claimed 2x actually land at K=64 M=128, the
+// shape used in v1.39's matmul measurement (20,589 cyc f32)?
+//
+// Per-PE storage budget at K=64 M=128 in f16:
+//   A_row [K]      = 64 * 2  = 128 B
+//   B [K*M]        = 64 * 128 * 2 = 16 KB  (was 32 KB in f32)
+//   C [M]          = 128 * 2 = 256 B
+//   total          ~ 16.5 KB / 48 KB    (was ~33 KB in f32)
+//
+// Half the storage means we could double K or M before hitting the
+// SRAM cap — that's the secondary 2x win Hasan flagged.
+
+param memcpy_params;
+
+param K: i16;       // inner dim
+param M: i16;       // output cols
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var A_row: [K]f16 align(16);          // per-PE: one row of A
+var B:     [K * M]f16 align(16);      // full B, per-PE (rowbcast'd)
+var C:     [M]f16 align(16);          // per-PE: one row of C
+
+var A_ptr: [*]f16 = &A_row;
+var B_ptr: [*]f16 = &B;
+var C_ptr: [*]f16 = &C;
+
+const C_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &C, .extent = M });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Initialize C to 0
+  for (@range(i16, M)) |i| {
+    C[i] = @as(f16, 0.0);
+  }
+
+  // Amortized DSD construction (v1.47 pattern): one @get_dsd outside
+  // the loop + @increment_dsd_offset per iter. Note the f16 type arg
+  // on increment.
+  var b_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &B[0],
+      .extent = M,
+  });
+  for (@range(i16, K)) |k| {
+    const a_k: f16 = A_row[k];
+    @fmach(C_dsd, C_dsd, b_row_dsd, a_k);
+    b_row_dsd = @increment_dsd_offset(b_row_dsd, M, f16);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(A_ptr, "A");
+  @export_symbol(B_ptr, "B");
+  @export_symbol(C_ptr, "C");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

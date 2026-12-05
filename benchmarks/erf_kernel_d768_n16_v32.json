@@ -1,0 +1,9 @@
+{
+  "version": "v1.32",
+  "N": 16,
+  "D": 768,
+  "cycles_max": 13889,
+  "cycles_mean": 13889.0,
+  "wall_us_at_850mhz": 16.34,
+  "max_abs_err_vs_scipy": 0.004228383302688599
+}

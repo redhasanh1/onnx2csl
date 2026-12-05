@@ -1,0 +1,56 @@
+{
+  "version": "v1.70 Day 2",
+  "kernel": "batched_gemm (1-Gemm + ReLU per slice)",
+  "_status": "PASS first try — wafer-parallel slice independence at compute level",
+
+  "shape": {
+    "batch_size": 2,
+    "width": 2,
+    "M_per_pe": 8,
+    "K": 16,
+    "M": 16,
+    "total_pes": 4
+  },
+  "dtype": "fp16",
+  "compile_target": "wse2 simfab, fabric-dims=9,4 fabric-offsets=4,1",
+
+  "correctness": {
+    "compile_status": "PASS",
+    "run_status": "PASS",
+    "max_abs_err": 5.6362e-4,
+    "mean_abs_err": 1.0226e-4,
+    "abs_err_threshold": 0.1,
+    "abs_err_under_threshold": true,
+    "slice_independence_check": {
+      "metric": "||y[0] - y[1]||_inf",
+      "value": 0.7833,
+      "min_required": 1e-3,
+      "passed": true,
+      "_meaning": "Different per-slice inputs produced different per-slice outputs. Compute-level slice independence proven."
+    }
+  },
+
+  "_what_this_proves": [
+    "Per-slice forward pass works correctly (matches numpy reference within f16 precision noise)",
+    "Slices compute INDEPENDENTLY — feeding x[0] != x[1] yields y[0] != y[1] in one launch",
+    "Per-slice memcpy_h2d_rowbcast successfully routes different inputs to different rows (slices)",
+    "Per-PE shared-W staging via memcpy_h2d (height=batch_size) successfully replicates the same W to every slice",
+    "Layout parameterization (slice_id, pe_in_slice) survives the compile and runtime path"
+  ],
+
+  "_what_this_doesnt_prove_yet": [
+    "Cycle parity vs single-instance baseline — Day 3 measures this with proper TSC profiling",
+    "Scaling beyond B=2 — Days 3-5 sweep B=2,4,8,16,32",
+    "Full DistilBERT composition — Day 4 layers multiple kernels per slice (LN, attention, FFN)"
+  ],
+
+  "_design_validated": [
+    "No collectives_2d needed (skipped entirely per Day 1 architectural call)",
+    "Shared W across slices via memcpy_h2d height=B (one transfer, same data per row)",
+    "Per-slice x via memcpy_h2d_rowbcast (each row gets its own data, broadcast across that row's PEs)"
+  ],
+
+  "_repro": "cd experiments/batched_gemm && stage to /tmp then: cslc layout.csl --params=batch_size:2,width:2,M_per_pe:8,K:16 --memcpy --channels=1 --arch=wse2 --fabric-dims=9,4 --fabric-offsets=4,1 -o out && cs_python run_smoke.py --batch-size 2 --width 2 --M_per_pe 8 --K 16 --bindir out",
+
+  "_next": "Day 3: add tsc_start/tsc_end profiling, sweep batch_size in {2,4,8,16,32} at the SAME compute shape, measure per-slice cycle spread. Acceptance: cycles_max(B) within 5% of single-instance baseline — proves no inter-slice contention at scale."
+}

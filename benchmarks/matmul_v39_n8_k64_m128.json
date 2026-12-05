@@ -1,0 +1,14 @@
+{
+  "version": "v1.39",
+  "shape": "Q@K^T attention head",
+  "N": 8, "K": 64, "M": 128,
+  "cycles_max": 20589,
+  "cycles_mean": 20589.0,
+  "wall_us_at_850mhz": 24.22,
+  "max_abs_err_vs_numpy": 6.706e-08,
+  "max_rel_err_vs_numpy": 4.385e-04,
+  "_use": "BERT-base attention head: Q[N_q, d_k] @ K^T[d_k, N_k]. d_k=64 typical, N_k=128 for seq_len=128.",
+  "_per_pe_storage_kb": 32.75,
+  "_compute": "K * M = 8192 multiply-accumulates per PE per call. Measured 20589 cyc = 2.51 cyc/MAC (overhead from C init loop + per-k @get_dsd inside the K loop).",
+  "_kernel": "onnx2csl/kernels/matmul.csl"
+}

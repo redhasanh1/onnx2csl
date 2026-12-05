@@ -1,0 +1,81 @@
+// dwconv_f16.csl — depthwise Conv2d kernel, FP16 variant. v1.65 Day 9.
+//
+// Same structure as dwconv.csl but storage and arithmetic are f16.
+// WSE-2 datapath does 4 fmach/cycle vs 2 fmacs/cycle, so the FMA
+// portion should hit ~2x throughput. Same matmul_f16 / layernorm_f16
+// architectural-win pattern.
+//
+// Per-PE storage at K=9 (3x3 conv):
+//   W      = 9 * 2  = 18 B   (was 36 B in f32)
+//   b      = 1 * 2  = 2 B
+//   x      = 9 * 2  = 18 B   (was 36 B in f32)
+//   y      = 1 * 2  = 2 B
+//   scratch= 9 * 2  = 18 B   (was 36 B in f32)
+//   total ~ 58 B / 48 KB
+//
+// Tiny storage — the win is throughput, not memory. fmuls/fadds
+// in v1.20 do ~K cycles of compute + reduce overhead. fmulh does
+// the same K elements in ~K/2 cycles (4 f16/cycle vs 2 f32/cycle).
+//
+// Host I/O:
+//   * memcpy_h2d packs W, b, x as u32 pairs (2 f16 per u32 word).
+//     C*K, C, C*K, C must all be even (typical: C=64 K=9 -> 576, 64,
+//     576, 64 -- 576/2=288 u32 words for W; emitter validates).
+//   * memcpy_d2h y[C] as u32 pairs (C must be even).
+
+param memcpy_params;
+
+param K: i16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var W:       [K]f16 align(16);
+var b:       [2]f16 align(16);   // 2-element so the u32-paired transfer
+                                  //   doesn't need a special 1-elem path.
+                                  //   Only b[0] is the bias; b[1] is padding.
+var x:       [K]f16 align(16);
+var y:       [2]f16 align(16);   // same pad
+var scratch: [K]f16 align(16);
+
+var W_ptr: [*]f16 = &W;
+var b_ptr: [*]f16 = &b;
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const W_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &W,       .extent = K });
+const x_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &x,       .extent = K });
+const scratch_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scratch, .extent = K });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // scratch = W * x (elementwise, K-extent f16 vector multiply)
+  @fmulh(scratch_dsd, W_dsd, x_dsd);
+  // acc = b + sum(scratch) — same reduce as f32 sibling, just f16.
+  var acc: f16 = b[0];
+  @faddh(&acc, acc, scratch_dsd);
+  y[0] = acc;
+  y[1] = @as(f16, 0.0);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W_ptr, "W");
+  @export_symbol(b_ptr, "b");
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

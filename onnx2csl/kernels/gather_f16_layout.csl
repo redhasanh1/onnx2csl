@@ -1,0 +1,34 @@
+// gather_f16_layout.csl — 1x1 PE strip, on-PE embedding lookup. v1.65 Day 12.
+
+param V: i32;   // vocab size  (i32 so V*D fits at vocab >= 512)
+param D: i16;   // embedding dim per token
+param N: i16;   // max indices per call
+
+comptime {
+  @comptime_assert(V >= 1);
+  @comptime_assert(D >= 1);
+  @comptime_assert(N >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = 1,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(1, 1);
+
+  @set_tile_code(0, 0, "pe_program.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .V = V,
+    .D = D,
+    .N = N,
+  });
+
+  @export_name("data",    [*]f16, true);  // [V, D] embedding table (staged once)
+  @export_name("indices", [*]u32, true);  // [N] token IDs (per-call)
+  @export_name("y",       [*]f16, true);  // [N, D] output (per-call)
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

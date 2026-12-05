@@ -1,0 +1,77 @@
+// layout_fp16.csl — same 1x6 strip as layout.csl but exports buffers as
+// [*]f16 to match the FP16 kernels.
+
+param M_per_pe_0: i16;
+param K_0:        i16;
+param M_1:        i16;
+param MEMCPYH2D_DATA_1_ID: i16;
+param MEMCPYD2H_DATA_1_ID: i16;
+
+const Cx:   color = @get_color(6);
+const Ch_a: color = @get_color(7);
+const Ch_b: color = @get_color(8);
+const Ch_c: color = @get_color(9);
+const Ch_d: color = @get_color(10);
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = 6,
+  .height = 1,
+  .MEMCPYH2D_1 = MEMCPYH2D_DATA_1_ID,
+  .MEMCPYD2H_1 = MEMCPYD2H_DATA_1_ID,
+});
+
+layout {
+  @set_rectangle(6, 1);
+
+  @set_tile_code(0, 0, "memcpy_edge/west.csl", .{
+    .USER_IN_1 = Cx,
+    .memcpy_params = memcpy.get_params(0),
+  });
+
+  @set_tile_code(1, 0, "gemm_0_pe.csl", .{
+    .M = M_per_pe_0, .K = K_0,
+    .Cx = Cx, .Ch = Ch_a,
+    .Ch_peer_1 = Ch_a, .Ch_peer_2 = Ch_a, .Ch_peer_3 = Ch_a,
+    .forward_x_east = true,
+    .forward_peer_1 = false, .forward_peer_2 = false, .forward_peer_3 = false,
+    .memcpy_params = memcpy.get_params(1),
+  });
+
+  @set_tile_code(2, 0, "gemm_0_pe.csl", .{
+    .M = M_per_pe_0, .K = K_0,
+    .Cx = Cx, .Ch = Ch_b,
+    .Ch_peer_1 = Ch_a, .Ch_peer_2 = Ch_a, .Ch_peer_3 = Ch_a,
+    .forward_x_east = true,
+    .forward_peer_1 = true, .forward_peer_2 = false, .forward_peer_3 = false,
+    .memcpy_params = memcpy.get_params(2),
+  });
+
+  @set_tile_code(3, 0, "gemm_0_pe.csl", .{
+    .M = M_per_pe_0, .K = K_0,
+    .Cx = Cx, .Ch = Ch_c,
+    .Ch_peer_1 = Ch_a, .Ch_peer_2 = Ch_b, .Ch_peer_3 = Ch_a,
+    .forward_x_east = true,
+    .forward_peer_1 = true, .forward_peer_2 = true, .forward_peer_3 = false,
+    .memcpy_params = memcpy.get_params(3),
+  });
+
+  @set_tile_code(4, 0, "gemm_0_pe.csl", .{
+    .M = M_per_pe_0, .K = K_0,
+    .Cx = Cx, .Ch = Ch_d,
+    .Ch_peer_1 = Ch_a, .Ch_peer_2 = Ch_b, .Ch_peer_3 = Ch_c,
+    .forward_x_east = false,
+    .forward_peer_1 = true, .forward_peer_2 = true, .forward_peer_3 = true,
+    .memcpy_params = memcpy.get_params(4),
+  });
+
+  @set_tile_code(5, 0, "gemm_1_pe.csl", .{
+    .M = M_1, .K_pe = M_per_pe_0,
+    .Ch_a = Ch_a, .Ch_b = Ch_b, .Ch_c = Ch_c, .Ch_d = Ch_d,
+    .memcpy_params = memcpy.get_params(5),
+  });
+
+  @export_name("W_0", [*]f16, true);
+  @export_name("b_0", [*]f16, true);
+  @export_name("W_1", [*]f16, true);
+  @export_name("b_1", [*]f16, true);
+}

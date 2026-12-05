@@ -1,0 +1,128 @@
+// SUMMA f16 smoke pe_program — copy of onnx2csl/kernels/summa_gemm_f16.csl.
+
+param c2d_params;
+param memcpy_params;
+
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+
+const EXIT:            local_task_id = @get_local_task_id(12);
+const compute_task_id: local_task_id = @get_local_task_id(13);
+const x_task_id:       local_task_id = @get_local_task_id(14);
+const y_task_id:       local_task_id = @get_local_task_id(15);
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+const mpi_y = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.y,
+    .queues = [2]u16{3, 5},
+    .dest_dsr_ids = [1]u16{2},
+    .src0_dsr_ids = [1]u16{2},
+    .src1_dsr_ids = [1]u16{2}
+});
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const P = @get_rectangle().width;
+
+var A_tile = @zeros([Mt * Kt]f16);
+var B_tile = @zeros([Kt * Nt]f16);
+var C_tile = @zeros([Mt * Nt]f16);
+var A_buffer = @zeros([Mt * Kt]f16);
+var B_buffer = @zeros([Kt * Nt]f16);
+
+var ptr_A: [*]f16 = &A_tile;
+var ptr_B: [*]f16 = &B_tile;
+var ptr_C: [*]f16 = &C_tile;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var px: u16;
+var py: u16;
+var step: u16 = 0;
+
+task x_done() void {
+  @activate(compute_task_id);
+}
+
+task y_done() void {
+  @unblock(compute_task_id);
+}
+
+fn main() void {
+  @assert(step < P);
+
+  if (step == 0) {
+    timestamp.enable_tsc();
+    timestamp.get_timestamp(&tsc_start);
+    mpi_x.init();
+    mpi_y.init();
+    px = mpi_x.pe_id;
+    py = mpi_y.pe_id;
+  }
+
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  const Bp = if (py == step) &B_tile  else &B_buffer;
+  // collectives_2d.broadcast takes a u32-word count; f16 packs 2/word.
+  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), (Mt * Kt) / 2, x_task_id);
+  mpi_y.broadcast(step, @ptrcast([*]u32, Bp), (Kt * Nt) / 2, y_task_id);
+}
+
+task compute() void {
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  const Bp = if (py == step) &B_tile  else &B_buffer;
+
+  var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+  A_dsd = @set_dsd_base_addr(A_dsd, Ap);
+
+  for (@range(i16, Kt)) |k| {
+    var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+
+    for (@range(i16, Nt)) |j| {
+      const b: f16 = Bp.*[j * Kt + k];
+      @fmach(C_dsd, C_dsd, A_dsd, b);
+      C_dsd = @increment_dsd_offset(C_dsd, Mt, f16);
+    }
+    A_dsd = @increment_dsd_offset(A_dsd, Mt, f16);
+  }
+
+  step += 1;
+  @block(compute_task_id);
+
+  if (step != P) {
+    main();
+  } else {
+    timestamp.get_timestamp(&tsc_end);
+    timestamp.disable_tsc();
+    @activate(EXIT);
+  }
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(compute, compute_task_id);
+  @bind_local_task(x_done, x_task_id);
+  @bind_local_task(y_done, y_task_id);
+  @block(compute_task_id);
+
+  @export_symbol(ptr_A, "A");
+  @export_symbol(ptr_B, "B");
+  @export_symbol(ptr_C, "C");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

@@ -1,0 +1,160 @@
+// softmax.csl — on-PE Softmax (v1.34, polynomial-exp).
+//
+// CSL 2.10 has no @exp in <math>. We approximate with a degree-9
+// polynomial fit on [-K, 0] (offline by benchmarks/fit_exp_poly.py).
+// After the standard max-subtract numerical-stability trick, all
+// inputs land in [min - max, 0]; we clamp to [-K, 0] (masked / -inf
+// positions saturate to exp(-K) ≈ 3.4e-4 with K=8, well below
+// 1/D_max for typical attention sizes).
+//
+// Algorithm per PE (one row of length D):
+//
+//     m = max(x)                    -- scalar loop reduce
+//     t = x - m                     -- scalar loop  (t in [-K_real, 0])
+//     t = max(t, -K_vec)            -- DSD vec-max clamp
+//     acc = polynomial_horner(t)    -- 18 DSD ops, all vec+vec / vec*vec
+//     s = sum(acc)                  -- scalar loop reduce
+//     y = acc * (1/s)               -- scalar loop  (in-place divide)
+//
+// Storage budget (per PE, 48 KB): 14 × D × 4 bytes.
+//   x, acc, y                   3 working vectors
+//   a0_vec ... a9_vec           10 polynomial broadcast vectors
+//   minK_vec                    1 clamp floor broadcast vector
+// Total: 14 × D × 4. Fits at D ≤ 768.
+
+param memcpy_params;
+
+param D: i16;             // axis size (sequence length for attention)
+param a0_bits:  u32;
+param a1_bits:  u32;
+param a2_bits:  u32;
+param a3_bits:  u32;
+param a4_bits:  u32;
+param a5_bits:  u32;
+param a6_bits:  u32;
+param a7_bits:  u32;
+param a8_bits:  u32;
+param a9_bits:  u32;
+param negK_bits: u32;     // -K (= -8.0 for v1.34 fit), clamp floor
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const math_lib  = @import_module("<math>");
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var x:   [D]f32;
+var acc: [D]f32;
+var y:   [D]f32;
+
+var a0_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a0_bits));
+var a1_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a1_bits));
+var a2_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a2_bits));
+var a3_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a3_bits));
+var a4_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a4_bits));
+var a5_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a5_bits));
+var a6_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a6_bits));
+var a7_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a7_bits));
+var a8_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a8_bits));
+var a9_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a9_bits));
+var minK_vec:[D]f32 = @constants([D]f32, @bitcast(f32, negK_bits));
+
+var x_ptr: [*]f32 = &x;
+var y_ptr: [*]f32 = &y;
+
+const x_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &x,        .extent = D });
+const acc_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &acc,      .extent = D });
+const y_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &y,        .extent = D });
+const a0_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a0_vec,   .extent = D });
+const a1_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a1_vec,   .extent = D });
+const a2_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a2_vec,   .extent = D });
+const a3_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a3_vec,   .extent = D });
+const a4_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a4_vec,   .extent = D });
+const a5_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a5_vec,   .extent = D });
+const a6_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a6_vec,   .extent = D });
+const a7_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a7_vec,   .extent = D });
+const a8_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a8_vec,   .extent = D });
+const a9_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &a9_vec,   .extent = D });
+const minK_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &minK_vec, .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Step 1: max reduce — DSD reduce form: @fmaxs(&scalar, init, dsd)
+  var m: f32 = math_lib.NEGATIVE_INF_f32;
+  @fmaxs(&m, m, x_dsd);
+
+  // Step 2: subtract max (scalar loop into x in-place)
+  for (@range(i16, D)) |i| {
+    x[i] = x[i] - m;
+  }
+
+  // Step 3: clamp to [-K, 0] via DSD vec-max with minK_vec.
+  //   x = max(x, minK_vec)   (upper bound is 0 by construction —
+  //   x_i - max(x) <= 0 always.)
+  @fmaxs(x_dsd, x_dsd, minK_dsd);
+
+  // Step 4: polynomial Horner.
+  //   acc = a9 * x
+  //   acc = a8 + acc; acc = acc * x
+  //   acc = a7 + acc; acc = acc * x
+  //   ... until a1
+  //   acc = a0 + acc        (no multiply after last add)
+  //
+  // 1 init mul + 9 adds + 8 muls = 18 DSD ops total.
+
+  @fmuls(acc_dsd, a9_dsd, x_dsd);
+
+  @fadds(acc_dsd, a8_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a7_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a6_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a5_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a4_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a3_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a2_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a1_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_dsd);
+
+  @fadds(acc_dsd, a0_dsd, acc_dsd);
+
+  // Step 5: sum reduce — DSD reduce form
+  var s: f32 = 0.0;
+  @fadds(&s, s, acc_dsd);
+
+  // Step 6: divide by s -> y. Scalar loop with multiplicative inv.
+  const inv_s: f32 = math_lib.inv(s);
+  for (@range(i16, D)) |i| {
+    y[i] = acc[i] * inv_s;
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

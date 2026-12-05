@@ -1,0 +1,3069 @@
+{
+  "build_dir": "C:\\Documents In C local\\project1\\build_distilbert_lnpe",
+  "host_only": true,
+  "total_us": 451490.6,
+  "by_path": {
+    "host-numpy": {
+      "count": 222,
+      "us": 443221.3999999999
+    }
+  },
+  "by_op": {
+    "Gather": {
+      "count": 1,
+      "us": 50248.8,
+      "paths": {
+        "host-numpy": 1
+      },
+      "ort_op_types": []
+    },
+    "Add": {
+      "count": 46,
+      "us": 25828.6,
+      "paths": {
+        "host-numpy": 46
+      },
+      "ort_op_types": []
+    },
+    "LayerNorm": {
+      "count": 14,
+      "us": 8311.3,
+      "paths": {
+        "host-numpy": 14
+      },
+      "ort_op_types": []
+    },
+    "Gemm": {
+      "count": 38,
+      "us": 336234.29999999993,
+      "paths": {
+        "host-numpy": 38
+      },
+      "ort_op_types": []
+    },
+    "Reshape": {
+      "count": 26,
+      "us": 331.6,
+      "paths": {
+        "host-numpy": 26
+      },
+      "ort_op_types": []
+    },
+    "Transpose": {
+      "count": 24,
+      "us": 466.90000000000003,
+      "paths": {
+        "host-numpy": 24
+      },
+      "ort_op_types": []
+    },
+    "Div": {
+      "count": 13,
+      "us": 5254.4,
+      "paths": {
+        "host-numpy": 13
+      },
+      "ort_op_types": []
+    },
+    "MatMul": {
+      "count": 12,
+      "us": 407.3,
+      "paths": {
+        "host-numpy": 12
+      },
+      "ort_op_types": []
+    },
+    "Equal": {
+      "count": 1,
+      "us": 379.3,
+      "paths": {
+        "host-numpy": 1
+      },
+      "ort_op_types": []
+    },
+    "Expand": {
+      "count": 2,
+      "us": 112.30000000000001,
+      "paths": {
+        "host-numpy": 2
+      },
+      "ort_op_types": []
+    },
+    "Where": {
+      "count": 6,
+      "us": 2328.7000000000003,
+      "paths": {
+        "host-numpy": 6
+      },
+      "ort_op_types": []
+    },
+    "Softmax": {
+      "count": 6,
+      "us": 403.0,
+      "paths": {
+        "host-numpy": 6
+      },
+      "ort_op_types": []
+    },
+    "ResidualAdd": {
+      "count": 12,
+      "us": 336.9,
+      "paths": {
+        "host-numpy": 12
+      },
+      "ort_op_types": []
+    },
+    "Erf": {
+      "count": 7,
+      "us": 8912.6,
+      "paths": {
+        "host-numpy": 7
+      },
+      "ort_op_types": []
+    },
+    "Mul": {
+      "count": 14,
+      "us": 3665.3999999999996,
+      "paths": {
+        "host-numpy": 14
+      },
+      "ort_op_types": []
+    }
+  },
+  "by_op_pe": {},
+  "candidates": [
+    {
+      "op": "Gemm",
+      "count": 38,
+      "wall_ms": 336.2342999999999,
+      "pct_total": 74.47204880898958,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "Gather",
+      "count": 1,
+      "wall_ms": 50.2488,
+      "pct_total": 11.129534036810512,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "Add",
+      "count": 46,
+      "wall_ms": 25.828599999999998,
+      "pct_total": 5.72073925791589,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "Erf",
+      "count": 7,
+      "wall_ms": 8.912600000000001,
+      "pct_total": 1.9740388836445322,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "medium",
+      "ort_op_types": []
+    },
+    {
+      "op": "LayerNorm",
+      "count": 14,
+      "wall_ms": 8.3113,
+      "pct_total": 1.8408578163089109,
+      "est_pe_us_total": 154.26352941176472,
+      "gap_x": 53.87728409749549,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Div",
+      "count": 13,
+      "wall_ms": 5.2543999999999995,
+      "pct_total": 1.1637894565246762,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Mul",
+      "count": 14,
+      "wall_ms": 3.6653999999999995,
+      "pct_total": 0.8118441447064456,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Where",
+      "count": 6,
+      "wall_ms": 2.3287000000000004,
+      "pct_total": 0.5157803949849676,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Transpose",
+      "count": 24,
+      "wall_ms": 0.46690000000000004,
+      "pct_total": 0.10341300571927745,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "MatMul",
+      "count": 12,
+      "wall_ms": 0.4073,
+      "pct_total": 0.09021228791917263,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Softmax",
+      "count": 6,
+      "wall_ms": 0.403,
+      "pct_total": 0.08925988713829258,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Equal",
+      "count": 1,
+      "wall_ms": 0.3793,
+      "pct_total": 0.08401060841576768,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "ResidualAdd",
+      "count": 12,
+      "wall_ms": 0.3369,
+      "pct_total": 0.07461949373918306,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Reshape",
+      "count": 26,
+      "wall_ms": 0.3316,
+      "pct_total": 0.07344560440460998,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    },
+    {
+      "op": "Expand",
+      "count": 2,
+      "wall_ms": 0.11230000000000001,
+      "pct_total": 0.02487316457972769,
+      "est_pe_us_total": null,
+      "gap_x": null,
+      "roi": "low",
+      "ort_op_types": []
+    }
+  ],
+  "steps": [
+    {
+      "idx": 0,
+      "op": "Gather",
+      "name": "/distilbert/embeddings/word_embeddings/Gather",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 50248.8
+    },
+    {
+      "idx": 1,
+      "op": "Add",
+      "name": "/distilbert/embeddings/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 618.3
+    },
+    {
+      "idx": 2,
+      "op": "LayerNorm",
+      "name": "/distilbert/embeddings/LayerNorm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 667.9,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 3,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.0/attention/q_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 21550.6
+    },
+    {
+      "idx": 4,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/attention/q_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 824.3
+    },
+    {
+      "idx": 5,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.0/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 18.1
+    },
+    {
+      "idx": 6,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.0/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 22.8
+    },
+    {
+      "idx": 7,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.0/attention/k_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3187.7
+    },
+    {
+      "idx": 8,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/attention/k_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 465.4
+    },
+    {
+      "idx": 9,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.7
+    },
+    {
+      "idx": 10,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.0/attention/v_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 5389.5
+    },
+    {
+      "idx": 11,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/attention/v_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 611.4
+    },
+    {
+      "idx": 12,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.6
+    },
+    {
+      "idx": 13,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.0/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 18.6
+    },
+    {
+      "idx": 14,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.0/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 388.6
+    },
+    {
+      "idx": 15,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.0/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        16
+      ],
+      "wall_clock_us": 25.9
+    },
+    {
+      "idx": 16,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.0/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 40.3
+    },
+    {
+      "idx": 17,
+      "op": "Equal",
+      "name": "/distilbert/transformer/layer.0/attention/Equal",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16
+      ],
+      "wall_clock_us": 379.3
+    },
+    {
+      "idx": 18,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        1,
+        1,
+        16
+      ],
+      "wall_clock_us": 13.3
+    },
+    {
+      "idx": 19,
+      "op": "Expand",
+      "name": "/distilbert/transformer/layer.0/attention/Expand",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 67.9
+    },
+    {
+      "idx": 20,
+      "op": "Where",
+      "name": "/distilbert/transformer/layer.0/attention/Where",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 408.2
+    },
+    {
+      "idx": 21,
+      "op": "Softmax",
+      "name": "/distilbert/transformer/layer.0/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 78.3
+    },
+    {
+      "idx": 22,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.0/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 32.4
+    },
+    {
+      "idx": 23,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.0/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 14.4
+    },
+    {
+      "idx": 24,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_4",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 8.9
+    },
+    {
+      "idx": 25,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.0/attention/out_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2939.6
+    },
+    {
+      "idx": 26,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/attention/out_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 432.0
+    },
+    {
+      "idx": 27,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.0/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 32.3
+    },
+    {
+      "idx": 28,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.0/sa_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 582.9,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 29,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.0/ffn/lin1/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 8681.0
+    },
+    {
+      "idx": 30,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/ffn/lin1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 613.4
+    },
+    {
+      "idx": 31,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.0/ffn/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 446.1
+    },
+    {
+      "idx": 32,
+      "op": "Erf",
+      "name": "/distilbert/transformer/layer.0/ffn/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 1596.0
+    },
+    {
+      "idx": 33,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/ffn/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 428.2
+    },
+    {
+      "idx": 34,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.0/ffn/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 66.1
+    },
+    {
+      "idx": 35,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.0/ffn/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 434.8
+    },
+    {
+      "idx": 36,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.0/ffn/lin2/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 11552.1
+    },
+    {
+      "idx": 37,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.0/ffn/lin2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 599.9
+    },
+    {
+      "idx": 38,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.0/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 28.8
+    },
+    {
+      "idx": 39,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.0/output_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 617.2,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 40,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.1/attention/q_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 5993.1
+    },
+    {
+      "idx": 41,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/attention/q_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 811.4
+    },
+    {
+      "idx": 42,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.1/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 23.8
+    },
+    {
+      "idx": 43,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.1/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 31.9
+    },
+    {
+      "idx": 44,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.1/attention/k_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3315.0
+    },
+    {
+      "idx": 45,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/attention/k_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 577.7
+    },
+    {
+      "idx": 46,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.5
+    },
+    {
+      "idx": 47,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.1/attention/v_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2894.7
+    },
+    {
+      "idx": 48,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/attention/v_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 457.5
+    },
+    {
+      "idx": 49,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 14.8
+    },
+    {
+      "idx": 50,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.1/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 20.6
+    },
+    {
+      "idx": 51,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.1/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 415.6
+    },
+    {
+      "idx": 52,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.1/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        16
+      ],
+      "wall_clock_us": 25.4
+    },
+    {
+      "idx": 53,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.1/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 39.0
+    },
+    {
+      "idx": 54,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        1,
+        1,
+        16
+      ],
+      "wall_clock_us": 9.7
+    },
+    {
+      "idx": 55,
+      "op": "Expand",
+      "name": "/distilbert/transformer/layer.1/attention/Expand",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 44.4
+    },
+    {
+      "idx": 56,
+      "op": "Where",
+      "name": "/distilbert/transformer/layer.1/attention/Where",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 414.5
+    },
+    {
+      "idx": 57,
+      "op": "Softmax",
+      "name": "/distilbert/transformer/layer.1/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 85.5
+    },
+    {
+      "idx": 58,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.1/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 34.2
+    },
+    {
+      "idx": 59,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.1/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 15.8
+    },
+    {
+      "idx": 60,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_4",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 9.2
+    },
+    {
+      "idx": 61,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.1/attention/out_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 9084.2
+    },
+    {
+      "idx": 62,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/attention/out_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 667.8
+    },
+    {
+      "idx": 63,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 29.0
+    },
+    {
+      "idx": 64,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.1/sa_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 616.8,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 65,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.1/ffn/lin1/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 10796.4
+    },
+    {
+      "idx": 66,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/ffn/lin1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 659.9
+    },
+    {
+      "idx": 67,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.1/ffn/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 419.7
+    },
+    {
+      "idx": 68,
+      "op": "Erf",
+      "name": "/distilbert/transformer/layer.1/ffn/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 1594.0
+    },
+    {
+      "idx": 69,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/ffn/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 445.6
+    },
+    {
+      "idx": 70,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.1/ffn/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 96.0
+    },
+    {
+      "idx": 71,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.1/ffn/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 447.7
+    },
+    {
+      "idx": 72,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.1/ffn/lin2/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 15359.9
+    },
+    {
+      "idx": 73,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.1/ffn/lin2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 619.9
+    },
+    {
+      "idx": 74,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.1/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 26.9
+    },
+    {
+      "idx": 75,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.1/output_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 587.2,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 76,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.2/attention/q_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2984.7
+    },
+    {
+      "idx": 77,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/attention/q_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 427.1
+    },
+    {
+      "idx": 78,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.2/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 12.7
+    },
+    {
+      "idx": 79,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.2/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 15.7
+    },
+    {
+      "idx": 80,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.2/attention/k_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3149.4
+    },
+    {
+      "idx": 81,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/attention/k_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 500.9
+    },
+    {
+      "idx": 82,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.2/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.1
+    },
+    {
+      "idx": 83,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.2/attention/v_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3170.3
+    },
+    {
+      "idx": 84,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/attention/v_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 511.1
+    },
+    {
+      "idx": 85,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.2/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.8
+    },
+    {
+      "idx": 86,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.2/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 17.8
+    },
+    {
+      "idx": 87,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.2/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 393.4
+    },
+    {
+      "idx": 88,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.2/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        16
+      ],
+      "wall_clock_us": 24.5
+    },
+    {
+      "idx": 89,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.2/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 31.8
+    },
+    {
+      "idx": 90,
+      "op": "Where",
+      "name": "/distilbert/transformer/layer.2/attention/Where",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 379.3
+    },
+    {
+      "idx": 91,
+      "op": "Softmax",
+      "name": "/distilbert/transformer/layer.2/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 68.1
+    },
+    {
+      "idx": 92,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.2/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 31.2
+    },
+    {
+      "idx": 93,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.2/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 15.3
+    },
+    {
+      "idx": 94,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.2/attention/Reshape_4",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 9.0
+    },
+    {
+      "idx": 95,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.2/attention/out_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2961.7
+    },
+    {
+      "idx": 96,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/attention/out_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 485.6
+    },
+    {
+      "idx": 97,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 27.6
+    },
+    {
+      "idx": 98,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.2/sa_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 575.0,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 99,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.2/ffn/lin1/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 9069.5
+    },
+    {
+      "idx": 100,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/ffn/lin1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 712.1
+    },
+    {
+      "idx": 101,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.2/ffn/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 416.3
+    },
+    {
+      "idx": 102,
+      "op": "Erf",
+      "name": "/distilbert/transformer/layer.2/ffn/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 1383.8
+    },
+    {
+      "idx": 103,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/ffn/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 524.0
+    },
+    {
+      "idx": 104,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.2/ffn/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 81.8
+    },
+    {
+      "idx": 105,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.2/ffn/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 452.0
+    },
+    {
+      "idx": 106,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.2/ffn/lin2/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 11172.0
+    },
+    {
+      "idx": 107,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.2/ffn/lin2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 671.9
+    },
+    {
+      "idx": 108,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.2/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 28.0
+    },
+    {
+      "idx": 109,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.2/output_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 602.7,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 110,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.3/attention/q_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3493.9
+    },
+    {
+      "idx": 111,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/attention/q_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 555.2
+    },
+    {
+      "idx": 112,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.3/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.7
+    },
+    {
+      "idx": 113,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.3/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 17.7
+    },
+    {
+      "idx": 114,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.3/attention/k_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2979.7
+    },
+    {
+      "idx": 115,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/attention/k_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 506.6
+    },
+    {
+      "idx": 116,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.3/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.0
+    },
+    {
+      "idx": 117,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.3/attention/v_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2914.2
+    },
+    {
+      "idx": 118,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/attention/v_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 456.7
+    },
+    {
+      "idx": 119,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.3/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.2
+    },
+    {
+      "idx": 120,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.3/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 17.5
+    },
+    {
+      "idx": 121,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.3/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 405.0
+    },
+    {
+      "idx": 122,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.3/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        16
+      ],
+      "wall_clock_us": 23.0
+    },
+    {
+      "idx": 123,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.3/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 31.1
+    },
+    {
+      "idx": 124,
+      "op": "Where",
+      "name": "/distilbert/transformer/layer.3/attention/Where",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 370.9
+    },
+    {
+      "idx": 125,
+      "op": "Softmax",
+      "name": "/distilbert/transformer/layer.3/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 52.6
+    },
+    {
+      "idx": 126,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.3/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 30.1
+    },
+    {
+      "idx": 127,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.3/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.9
+    },
+    {
+      "idx": 128,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.3/attention/Reshape_4",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 8.6
+    },
+    {
+      "idx": 129,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.3/attention/out_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2945.5
+    },
+    {
+      "idx": 130,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/attention/out_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 457.2
+    },
+    {
+      "idx": 131,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.3/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 26.9
+    },
+    {
+      "idx": 132,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.3/sa_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 570.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 133,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.3/ffn/lin1/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 13310.8
+    },
+    {
+      "idx": 134,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/ffn/lin1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 698.8
+    },
+    {
+      "idx": 135,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.3/ffn/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 417.4
+    },
+    {
+      "idx": 136,
+      "op": "Erf",
+      "name": "/distilbert/transformer/layer.3/ffn/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 1438.3
+    },
+    {
+      "idx": 137,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/ffn/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 409.3
+    },
+    {
+      "idx": 138,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.3/ffn/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 74.4
+    },
+    {
+      "idx": 139,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.3/ffn/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 515.4
+    },
+    {
+      "idx": 140,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.3/ffn/lin2/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 11653.4
+    },
+    {
+      "idx": 141,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.3/ffn/lin2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 597.8
+    },
+    {
+      "idx": 142,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.3/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 28.1
+    },
+    {
+      "idx": 143,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.3/output_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 591.2,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 144,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.4/attention/q_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 6313.3
+    },
+    {
+      "idx": 145,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/attention/q_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 614.8
+    },
+    {
+      "idx": 146,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.4/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.6
+    },
+    {
+      "idx": 147,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.4/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 18.2
+    },
+    {
+      "idx": 148,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.4/attention/k_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2993.5
+    },
+    {
+      "idx": 149,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/attention/k_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 538.4
+    },
+    {
+      "idx": 150,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.4/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.3
+    },
+    {
+      "idx": 151,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.4/attention/v_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3422.6
+    },
+    {
+      "idx": 152,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/attention/v_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 451.0
+    },
+    {
+      "idx": 153,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.4/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.3
+    },
+    {
+      "idx": 154,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.4/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 16.5
+    },
+    {
+      "idx": 155,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.4/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 384.7
+    },
+    {
+      "idx": 156,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.4/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        16
+      ],
+      "wall_clock_us": 23.6
+    },
+    {
+      "idx": 157,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.4/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 32.1
+    },
+    {
+      "idx": 158,
+      "op": "Where",
+      "name": "/distilbert/transformer/layer.4/attention/Where",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 385.7
+    },
+    {
+      "idx": 159,
+      "op": "Softmax",
+      "name": "/distilbert/transformer/layer.4/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 64.7
+    },
+    {
+      "idx": 160,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.4/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 30.0
+    },
+    {
+      "idx": 161,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.4/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.4
+    },
+    {
+      "idx": 162,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.4/attention/Reshape_4",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 8.6
+    },
+    {
+      "idx": 163,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.4/attention/out_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3076.6
+    },
+    {
+      "idx": 164,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/attention/out_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 497.6
+    },
+    {
+      "idx": 165,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.4/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 26.5
+    },
+    {
+      "idx": 166,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.4/sa_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 571.6,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 167,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.4/ffn/lin1/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 14275.4
+    },
+    {
+      "idx": 168,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/ffn/lin1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 676.2
+    },
+    {
+      "idx": 169,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.4/ffn/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 400.8
+    },
+    {
+      "idx": 170,
+      "op": "Erf",
+      "name": "/distilbert/transformer/layer.4/ffn/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 1564.4
+    },
+    {
+      "idx": 171,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/ffn/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 449.0
+    },
+    {
+      "idx": 172,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.4/ffn/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 119.8
+    },
+    {
+      "idx": 173,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.4/ffn/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 461.8
+    },
+    {
+      "idx": 174,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.4/ffn/lin2/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 11248.2
+    },
+    {
+      "idx": 175,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.4/ffn/lin2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 589.5
+    },
+    {
+      "idx": 176,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.4/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 27.5
+    },
+    {
+      "idx": 177,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.4/output_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 581.3,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 178,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.5/attention/q_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3063.6
+    },
+    {
+      "idx": 179,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/attention/q_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 460.5
+    },
+    {
+      "idx": 180,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.5/attention/Reshape",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.3
+    },
+    {
+      "idx": 181,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.5/attention/Transpose",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 18.4
+    },
+    {
+      "idx": 182,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.5/attention/k_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 3038.4
+    },
+    {
+      "idx": 183,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/attention/k_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 498.3
+    },
+    {
+      "idx": 184,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.5/attention/Reshape_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.2
+    },
+    {
+      "idx": 185,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.5/attention/v_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2964.9
+    },
+    {
+      "idx": 186,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/attention/v_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 460.9
+    },
+    {
+      "idx": 187,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.5/attention/Reshape_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 13.0
+    },
+    {
+      "idx": 188,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.5/attention/Transpose_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 17.8
+    },
+    {
+      "idx": 189,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.5/attention/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 386.4
+    },
+    {
+      "idx": 190,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.5/attention/Transpose_2",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        64,
+        16
+      ],
+      "wall_clock_us": 23.6
+    },
+    {
+      "idx": 191,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.5/attention/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 45.1
+    },
+    {
+      "idx": 192,
+      "op": "Where",
+      "name": "/distilbert/transformer/layer.5/attention/Where",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 370.1
+    },
+    {
+      "idx": 193,
+      "op": "Softmax",
+      "name": "/distilbert/transformer/layer.5/attention/Softmax",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        16
+      ],
+      "wall_clock_us": 53.8
+    },
+    {
+      "idx": 194,
+      "op": "MatMul",
+      "name": "/distilbert/transformer/layer.5/attention/MatMul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        12,
+        16,
+        64
+      ],
+      "wall_clock_us": 30.0
+    },
+    {
+      "idx": 195,
+      "op": "Transpose",
+      "name": "/distilbert/transformer/layer.5/attention/Transpose_3",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        12,
+        64
+      ],
+      "wall_clock_us": 14.6
+    },
+    {
+      "idx": 196,
+      "op": "Reshape",
+      "name": "/distilbert/transformer/layer.5/attention/Reshape_4",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 8.6
+    },
+    {
+      "idx": 197,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.5/attention/out_lin/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2895.5
+    },
+    {
+      "idx": 198,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/attention/out_lin/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 483.5
+    },
+    {
+      "idx": 199,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.5/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 26.4
+    },
+    {
+      "idx": 200,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.5/sa_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 581.5,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 201,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.5/ffn/lin1/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 11738.5
+    },
+    {
+      "idx": 202,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/ffn/lin1/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 647.0
+    },
+    {
+      "idx": 203,
+      "op": "Div",
+      "name": "/distilbert/transformer/layer.5/ffn/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 397.9
+    },
+    {
+      "idx": 204,
+      "op": "Erf",
+      "name": "/distilbert/transformer/layer.5/ffn/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 1068.9
+    },
+    {
+      "idx": 205,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/ffn/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 423.6
+    },
+    {
+      "idx": 206,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.5/ffn/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 65.6
+    },
+    {
+      "idx": 207,
+      "op": "Mul",
+      "name": "/distilbert/transformer/layer.5/ffn/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        3072
+      ],
+      "wall_clock_us": 446.1
+    },
+    {
+      "idx": 208,
+      "op": "Gemm",
+      "name": "/distilbert/transformer/layer.5/ffn/lin2/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 12478.4
+    },
+    {
+      "idx": 209,
+      "op": "Add",
+      "name": "/distilbert/transformer/layer.5/ffn/lin2/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 640.6
+    },
+    {
+      "idx": 210,
+      "op": "ResidualAdd",
+      "name": "/distilbert/transformer/layer.5/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 28.9
+    },
+    {
+      "idx": 211,
+      "op": "LayerNorm",
+      "name": "/distilbert/transformer/layer.5/output_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 601.4,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 212,
+      "op": "Gemm",
+      "name": "/vocab_transform/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 2996.6
+    },
+    {
+      "idx": 213,
+      "op": "Add",
+      "name": "/vocab_transform/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 466.3
+    },
+    {
+      "idx": 214,
+      "op": "Div",
+      "name": "/activation/Div",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 382.5
+    },
+    {
+      "idx": 215,
+      "op": "Erf",
+      "name": "/activation/Erf",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 267.2
+    },
+    {
+      "idx": 216,
+      "op": "Add",
+      "name": "/activation/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 374.9
+    },
+    {
+      "idx": 217,
+      "op": "Mul",
+      "name": "/activation/Mul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 25.2
+    },
+    {
+      "idx": 218,
+      "op": "Mul",
+      "name": "/activation/Mul_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 378.7
+    },
+    {
+      "idx": 219,
+      "op": "LayerNorm",
+      "name": "/vocab_layer_norm/Add_1",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        768
+      ],
+      "wall_clock_us": 564.2,
+      "est_pe_cycles_per_call": 9366,
+      "est_pe_us_per_call": 11.018823529411765,
+      "est_pe_anchor": "LayerNorm@D=768=9366 cycles, scaled linear in D=768"
+    },
+    {
+      "idx": 220,
+      "op": "Gemm",
+      "name": "/vocab_projector/MatMul",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        30522
+      ],
+      "wall_clock_us": 85179.9
+    },
+    {
+      "idx": 221,
+      "op": "Add",
+      "name": "/vocab_projector/Add",
+      "path": "host-numpy",
+      "output_shape": [
+        1,
+        16,
+        30522
+      ],
+      "wall_clock_us": 1209.5
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+// layout.csl — v0.8.0 prototype: 1x3 strip of [west_edge, gemm, east_edge].
+//
+// Color/task ID map mirrors pipeline-03-multiple's convention:
+//   ID  var
+//    0  MEMCPYH2D_1   (host -> west edge)
+//    1  MEMCPYD2H_1   (east edge -> host)
+//    6  Cin           (west edge -> gemm)
+//    7  Cout          (gemm -> east edge)
+//    8  main_task_id  (local task on the gemm PE)
+
+param M: i16;
+param K: i16;
+param MEMCPYH2D_DATA_1_ID: i16;
+param MEMCPYD2H_DATA_1_ID: i16;
+
+const Cin:  color = @get_color(6);
+const Cout: color = @get_color(7);
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = 3,
+  .height = 1,
+  .MEMCPYH2D_1 = MEMCPYH2D_DATA_1_ID,
+  .MEMCPYD2H_1 = MEMCPYD2H_DATA_1_ID,
+});
+
+layout {
+  @set_rectangle(3, 1);
+
+  @set_tile_code(0, 0, "memcpy_edge/west.csl", .{
+    .USER_IN_1 = Cin,
+    .memcpy_params = memcpy.get_params(0),
+  });
+
+  @set_tile_code(1, 0, "pe_program.csl", .{
+    .M = M,
+    .K = K,
+    .Cin = Cin,
+    .Cout = Cout,
+    .memcpy_params = memcpy.get_params(1),
+  });
+
+  @set_tile_code(2, 0, "memcpy_edge/east.csl", .{
+    .USER_OUT_1 = Cout,
+    .memcpy_params = memcpy.get_params(2),
+  });
+
+  @export_name("W", [*]f32, true);
+  @export_name("b", [*]f32, true);
+}

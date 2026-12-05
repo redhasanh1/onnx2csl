@@ -1,0 +1,25 @@
+# Runtime deps for the host-side transpiler + orchestrator.
+# Install with:  pip install -r requirements.txt
+#
+# Lower bounds reflect what the project has been verified against.
+# Pinning to compatible-release (~=) is intentional: we want bug-fix
+# updates without picking up breaking major-version changes.
+#
+# The cs_python container brings its own pinned scientific Python
+# stack — these requirements are for the host side that emits CSL,
+# orchestrates per-step inference, and runs ORT comparisons.
+
+numpy>=1.26,<3
+onnx>=1.15
+onnxruntime>=1.17
+scipy>=1.11    # scipy.special.erf for exact GELU (v1.7+) and standalone Erf op
+
+# --- Optional ---
+# Needed only by the example exporters under examples/ that build
+# fresh ONNX from PyTorch. Skip if you only consume pre-exported
+# .onnx files.
+# torch>=2.2
+
+# --- Dev ---
+# pytest>=7
+# ruff>=0.4

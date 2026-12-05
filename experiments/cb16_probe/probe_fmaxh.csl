@@ -1,0 +1,24 @@
+// Quick probe: does @fmaxh exist for f16 DSDs?
+param memcpy_params;
+const D: i16 = 16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var x: [D]f16 align(16);
+var y: [D]f16 align(16);
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = D });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = D });
+
+fn main() void {
+  // f16 element-wise max(x, 0) -> y (this is ReLU as a DSD op)
+  @fmaxh(y_dsd, x_dsd, @as(f16, 0.0));
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(main);
+}

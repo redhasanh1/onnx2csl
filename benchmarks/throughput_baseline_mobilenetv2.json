@@ -1,0 +1,31 @@
+{
+  "build": "build_mobilenetv2",
+  "onnx": "public_models/mobilenetv2-12.onnx",
+  "batches": [
+    1
+  ],
+  "n_runs": 3,
+  "results": [
+    {
+      "batch": 1,
+      "transpiler_median_s": 0.30676329997368157,
+      "transpiler_per_inference_s": 0.30676329997368157,
+      "transpiler_inferences_per_s": 3.2598423608228035,
+      "transpiler_wall_s_each_run": [
+        0.30676329997368157,
+        0.3114367000525817,
+        0.30517589999362826
+      ],
+      "ort_median_s": 0.002776999957859516,
+      "ort_per_inference_s": 0.002776999957859516,
+      "ort_inferences_per_s": 360.1008336963714,
+      "transpiler_over_ort_ratio": 110.4657200679728,
+      "ort_wall_s_each_run": [
+        0.004094099975191057,
+        0.002776999957859516,
+        0.0025204999838024378
+      ]
+    }
+  ],
+  "_note": "Both columns are CPU host work. Transpiler is the onnx2csl host-only numpy path; ORT is CPU provider with all graph optimizations. Neither involves Cerebras silicon or simulator. This baseline anchors lever 5 ('eliminating CPU dispatch') in docs/inference-architecture-cerebras-vs-cuda.md \u2014 it shows how much CPU dispatch overhead exists today on the transpiler stack, which is what gets eliminated when the same graph runs on-PE."
+}

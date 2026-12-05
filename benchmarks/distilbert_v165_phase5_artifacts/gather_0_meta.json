@@ -1,0 +1,13 @@
+{
+  "op": "Gather",
+  "mode": "data_const",
+  "kernel_kind": "gather_multi_host_tiled",
+  "V": 30522,
+  "D": 768,
+  "kernel_N": 1,
+  "N_HOST": 16,
+  "N_HOST_TILE": 1,
+  "P_col": 2048,
+  "V_per_pe": 15,
+  "dtype": "fp16"
+}

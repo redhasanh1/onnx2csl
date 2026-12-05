@@ -1,0 +1,78 @@
+// layout.csl — v0.9.1: 1x4 strip combining row sharding (gemm_0 across 2 PEs)
+// with chained on-chip flow into a single-PE gemm_1 that writes D2H direct.
+//
+//   PE 0: west_edge (H2D)
+//   PE 1: gemm_0_a   (rows 0..M_a/2-1 of W_0, fused ReLU, sends y_a slice on Ch_a)
+//   PE 2: gemm_0_b   (rows M_a/2..M_a-1 of W_0, fused ReLU, sends y_b slice on Ch_b)
+//   PE 3: gemm_1     (single PE, receives Ch_a + Ch_b, writes D2H direct)
+//
+// Color allocation:
+//   Cx   = 6  (host x -> both gemm_0 PEs, fanout via passive routing)
+//   Ch_a = 7  (gemm_0_a -> gemm_1, passes east through gemm_0_b)
+//   Ch_b = 8  (gemm_0_b -> gemm_1, single hop east)
+
+param M_per_pe_0: i16;  // == M_a / 2 (rows per gemm_0 PE)
+param K_0:        i16;  // gemm_0 input dim
+param M_1:        i16;  // gemm_1 output dim
+param MEMCPYH2D_DATA_1_ID: i16;
+param MEMCPYD2H_DATA_1_ID: i16;
+
+const Cx:   color = @get_color(6);
+const Ch_a: color = @get_color(7);
+const Ch_b: color = @get_color(8);
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = 4,
+  .height = 1,
+  .MEMCPYH2D_1 = MEMCPYH2D_DATA_1_ID,
+  .MEMCPYD2H_1 = MEMCPYD2H_DATA_1_ID,
+});
+
+layout {
+  @set_rectangle(4, 1);
+
+  @set_tile_code(0, 0, "memcpy_edge/west.csl", .{
+    .USER_IN_1 = Cx,
+    .memcpy_params = memcpy.get_params(0),
+  });
+
+  // First gemm_0 PE: handles rows 0..M_per_pe_0-1; fans Cx east to peer.
+  // No upstream peer to forward (we're the leftmost gemm_0 PE).
+  @set_tile_code(1, 0, "gemm_0_pe.csl", .{
+    .M = M_per_pe_0,
+    .K = K_0,
+    .Cx = Cx,
+    .Ch = Ch_a,
+    .Ch_peer = Ch_b,            // unused here; forward_peer_h_east is false
+    .forward_x_east = true,
+    .forward_peer_h_east = false,
+    .memcpy_params = memcpy.get_params(1),
+  });
+
+  // Second gemm_0 PE: rows M_per_pe_0..2*M_per_pe_0-1; consumes Cx (no fwd);
+  // ALSO passes Ch_a from the west through to the east neighbor (gemm_1).
+  @set_tile_code(2, 0, "gemm_0_pe.csl", .{
+    .M = M_per_pe_0,
+    .K = K_0,
+    .Cx = Cx,
+    .Ch = Ch_b,
+    .Ch_peer = Ch_a,            // forward this WEST -> EAST
+    .forward_x_east = false,
+    .forward_peer_h_east = true,
+    .memcpy_params = memcpy.get_params(2),
+  });
+
+  @set_tile_code(3, 0, "gemm_1_pe.csl", .{
+    .M = M_1,
+    .K_a = M_per_pe_0,
+    .K_b = M_per_pe_0,
+    .Ch_a = Ch_a,
+    .Ch_b = Ch_b,
+    .memcpy_params = memcpy.get_params(3),
+  });
+
+  @export_name("W_0", [*]f32, true);
+  @export_name("b_0", [*]f32, true);
+  @export_name("W_1", [*]f32, true);
+  @export_name("b_1", [*]f32, true);
+}

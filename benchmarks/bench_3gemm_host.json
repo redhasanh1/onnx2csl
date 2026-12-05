@@ -1,0 +1,20 @@
+{
+  "model": "3gemm_mlp_K16",
+  "host_only": true,
+  "prewarm": true,
+  "n_inferences": 4,
+  "elapsed_us_per_inference": [
+    5449.9,
+    2669.3,
+    2508.2,
+    2702.8
+  ],
+  "cold_us": 5449.9,
+  "warm_us": [
+    2669.3,
+    2508.2,
+    2702.8
+  ],
+  "warm_mean_us": 2626.766666666667,
+  "speedup_cold_over_warm": 2.074756037206705
+}

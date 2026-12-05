@@ -1,0 +1,68 @@
+// fused_attention_f16_layout.csl — 1xN_q PE strip, mixed-precision. v1.53.
+
+param N_q: i16;
+param N_k: i16;
+param d_k: i16;
+param d_v: i16;
+
+param a0_bits:  u32;
+param a1_bits:  u32;
+param a2_bits:  u32;
+param a3_bits:  u32;
+param a4_bits:  u32;
+param a5_bits:  u32;
+param a6_bits:  u32;
+param a7_bits:  u32;
+param a8_bits:  u32;
+param a9_bits:  u32;
+param negK_bits: u32;
+param inv_sqrt_dk_bits: u32;
+
+comptime {
+  @comptime_assert(N_q >= 1);
+  @comptime_assert(N_k >= 1);
+  @comptime_assert(d_k >= 1);
+  @comptime_assert(d_v >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = N_q,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(N_q, 1);
+
+  for (@range(i16, N_q)) |t| {
+    @set_tile_code(t, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(t),
+      .N_k = N_k,
+      .d_k = d_k,
+      .d_v = d_v,
+      .a0_bits = a0_bits,
+      .a1_bits = a1_bits,
+      .a2_bits = a2_bits,
+      .a3_bits = a3_bits,
+      .a4_bits = a4_bits,
+      .a5_bits = a5_bits,
+      .a6_bits = a6_bits,
+      .a7_bits = a7_bits,
+      .a8_bits = a8_bits,
+      .a9_bits = a9_bits,
+      .negK_bits = negK_bits,
+      .inv_sqrt_dk_bits = inv_sqrt_dk_bits,
+    });
+  }
+
+  // f16 host I/O exports.
+  @export_name("Q",   [*]f16, true);
+  @export_name("K_t", [*]f16, true);
+  @export_name("V",   [*]f16, true);
+  @export_name("y",   [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_t1",    [*]u16, true);
+  @export_name("tsc_t2",    [*]u16, true);
+  @export_name("tsc_t3",    [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

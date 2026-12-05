@@ -1,0 +1,9 @@
+{
+  "kernel_buckets": [
+    16
+  ],
+  "D": 768,
+  "eps": 9.999999960041972e-13,
+  "dtype": "fp16",
+  "op": "FusedLnAdd"
+}

@@ -1,0 +1,104 @@
+// gemm_batched_fp16.csl — static-weight Gemm with N-row in-launch batching.
+// v1.61 Fix 2.
+//
+// Replaces the per-row launch pattern of gemm_fp16.csl. Each PE owns
+// the same row-sharded W (M_per_pe rows, K cols) staged ONCE at session
+// load. Each launch processes N input vectors and produces N output
+// vectors:
+//
+//   for n in 0..N:
+//     for k in 0..K:
+//       Y[n, :] += W[:, k] * X[n, k]
+//     Y[n, :] += b
+//
+// Storage per PE at K=768, M_per_pe=24, fp16, N=8:
+//   W:  M_per_pe * K * 2     = 24 * 768 * 2 = 36 KB
+//   b:  M_per_pe * 2          = 48 B
+//   X:  N * K * 2             = 8 * 768 * 2 = 12 KB
+//   Y:  N * M_per_pe * 2      = 8 * 24 * 2  = 384 B
+//   total                     ~ 48 KB         (at the cap)
+//
+// At N=4: 6 KB X buffer, total 42 KB, comfortable.
+// At N=16: 24 KB X buffer, exceeds at this width — emitter must
+// pick wider sharding (smaller M_per_pe) to make room.
+//
+// The launch-amortization win: for DistilBERT B=32 batched inference
+// at seq=16 (= 512 input rows per Gemm step), N=8 collapses 512
+// per-row launches to 64 batched launches per Gemm. With Fix 1's
+// nonblock pipelining stacked on top, overall dispatch overhead
+// drops by ~8x.
+//
+// f16 precision: K=768 sums in f16 may degrade max_rel_err to ~3-5%.
+// For typical post-LN transformer activations this is argmax-stable
+// (matches the v1.51-v1.53 fp16 pipeline trade). If breaks accuracy
+// tests, v1.62 ships an f32-accumulator variant.
+
+param memcpy_params;
+param N: i16;          // batch rows per launch
+param M_per_pe: i16;   // rows of W owned by this PE
+param K: i16;          // input dimension
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Per-PE storage. W is column-major (W[m + k*M_per_pe]) for contiguous
+// column reads in the inner k loop — same pattern as gemm_fp16.csl.
+var W: [@as(i32, M_per_pe) * @as(i32, K)]f16 align(16);
+var b: [M_per_pe]f16 align(16);
+var X: [@as(i32, N) * @as(i32, K)]f16 align(16);   // N input rows, row-major
+var Y: [@as(i32, N) * @as(i32, M_per_pe)]f16 align(16);   // N output rows
+
+var W_ptr: [*]f16 = &W;
+var b_ptr: [*]f16 = &b;
+var X_ptr: [*]f16 = &X;
+var Y_ptr: [*]f16 = &Y;
+
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = M_per_pe });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  for (@range(i16, N)) |n| {
+    // Y_row = W * X[n] + b, computed in f16. Same DSD walk as
+    // gemm_fp16.csl, just per-row inside the outer N loop.
+    var Y_row_dsd = @get_dsd(mem1d_dsd, .{
+        .base_address = &Y[@as(i32, n) * @as(i32, M_per_pe)],
+        .extent = M_per_pe,
+    });
+
+    // Initialize this row's Y to 0 before accumulating.
+    var i: i16 = 0;
+    while (i < M_per_pe) : (i += 1) {
+      Y[@as(i32, n) * @as(i32, M_per_pe) + @as(i32, i)] = @as(f16, 0.0);
+    }
+
+    var W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M_per_pe });
+    for (@range(i16, K)) |k| {
+      const x_nk: f16 = X[@as(i32, n) * @as(i32, K) + @as(i32, k)];
+      @fmach(Y_row_dsd, Y_row_dsd, W_col_dsd, x_nk);
+      W_col_dsd = @increment_dsd_offset(W_col_dsd, M_per_pe, f16);
+    }
+    @faddh(Y_row_dsd, Y_row_dsd, b_dsd);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W_ptr, "W");
+  @export_symbol(b_ptr, "b");
+  @export_symbol(X_ptr, "X");
+  @export_symbol(Y_ptr, "Y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

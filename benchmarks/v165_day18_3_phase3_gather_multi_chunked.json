@@ -1,0 +1,90 @@
+{
+  "version": "v1.65 Day 18 #3 Phase 3",
+  "experiment": "Chunked-N multi-PE row-shard Gather kernel + emit/pool wiring",
+
+  "_question": "Phase 2's gather_multi_f16.csl sizes y_partial_f32 + y_reduced_f32 at N*D. At modest D the per-PE f32 partial alone (4*N*D) burns most of the 40 KB budget, so _pick_gather_grid returns None for shapes like V=4096 D=128 N=32 even though the data-shard fits at moderate P_col. Can we shrink the partial scratch?",
+  "_answer": "Yes. Phase 3 chunks N into N_TILES = N / N_TILE sequential reduce passes. The per-PE f32 partial is now N_TILE*D, not N*D. emit_cnn falls back through a 3-step ladder: single-PE -> multi-PE (Phase 2) -> multi-PE chunked (Phase 3). _auto_pick mirrors it. The persistent driver pool gained _load/_run_gather_multi_chunked_fp16 (host-visible protocol unchanged from Phase 2; the kernel iterates tiles internally per call).",
+
+  "kernel": {
+    "files": [
+      "onnx2csl/kernels/gather_multi_chunked_f16.csl",
+      "onnx2csl/kernels/gather_multi_chunked_f16_layout.csl"
+    ],
+    "params": ["V", "D", "N", "N_TILE", "V_per_pe", "P_col"],
+    "comptime_assertions": [
+      "N >= 1",
+      "N_TILE >= 1 and N_TILE <= N",
+      "N % N_TILE == 0",
+      "V_per_pe * P_col >= V"
+    ],
+    "buffers_per_PE": {
+      "data":           "V_per_pe * D * 2  (sharded static)",
+      "indices":        "N * 4              (full, per-call)",
+      "y":              "N * D * 2          (full output, all PEs)",
+      "y_local":        "N_TILE * D * 2     (tile-sized scratch)",
+      "y_partial_f32":  "N_TILE * D * 4     (tile-sized scratch)",
+      "y_reduced_f32":  "N_TILE * D * 4     (tile-sized scratch)"
+    },
+    "state_machine": [
+      "main: tsc_start, init mpi_x, tile_idx=0, local_gather_tile, kick_tile_reduce",
+      "reduce_done: downcast partial[0..N_TILE*D] -> y[tile_idx*N_TILE*D ..], tile_idx += 1",
+      "  if tile_idx == N_TILES: tsc_end, disable_tsc, activate EXIT",
+      "  else: local_gather_tile, kick_tile_reduce (re-arms same task)"
+    ]
+  },
+
+  "picker": {
+    "name": "_pick_gather_grid_chunked",
+    "signature": "(V, D, N, P_cols, N_TILES) -> (P_col, N_TILE) | None",
+    "search_order": "iterate P_cols small->large; at each viable P_col try N_TILEs large->small; return the first (P, N_TILE) whose total per-PE bytes <= budget. Preferring larger N_TILE at the chosen P_col minimizes reduce passes.",
+    "budget_formula": "4*N + 2*N*D + 2*N_TILE*D + 8*N_TILE*D + V_per_pe*D*2"
+  },
+
+  "dispatch_ladder": {
+    "1_single_PE": "if _gather_shape_fits(V, D, N): kernel_kind='gather_single'",
+    "2_multi_PE":  "elif _pick_gather_grid(V, D, N): kernel_kind='gather_multi' (P_col)",
+    "3_chunked":   "elif _pick_gather_grid_chunked(V, D, N): kernel_kind='gather_multi_chunked' (P_col, N_TILE)",
+    "4_host":      "else: on_pe omitted, orchestrator falls back to numpy take"
+  },
+
+  "shape_routing": {
+    "V128_D64_N16_PoC":            { "single_PE": true,  "chose": "gather_single" },
+    "V2048_D64_N16":               { "single_PE": false, "Phase2": true,  "chose": "gather_multi P_col=16" },
+    "V4096_D128_N32_NEW":          { "single_PE": false, "Phase2": false, "Phase3": true, "chose": "gather_multi_chunked (P_col, N_TILE) — Phase 2 picker returned None at this shape; chunked unlocks it" },
+    "V30522_D768_N16_DistilBERT": { "single_PE": false, "Phase2": false, "Phase3": false,
+                                      "_why": "y[N,D]=24KB plus indices+tile scratch+data shard at P_col=2048 still exceeds budget. Phase 4 would need to NOT hold y on non-root PEs (architectural change).",
+                                      "chose": "host fallback" }
+  },
+
+  "tests": {
+    "new_file": "tests/test_v165_day18_gather_multi_chunked_wiring.py",
+    "count": 20,
+    "areas": [
+      "picker: unlocks Phase 2 failures, prefers largest N_TILE at chosen P, returns None when y-output dominates budget, returns viable pick when Phase 2 also fits (sanity), N_TILE divides N",
+      "emit kernel: files, meta fields, commands.sh params (V/D/N/N_TILE/V_per_pe/P_col), fp16/divisibility guards",
+      "emit_cnn dispatch: chunked picked when Phase 2 fails, manifest carries N_TILE; ladder still prefers Phase 2 / single-PE when they fit",
+      "pool driver: load/run dispatch on meta.kernel_kind == 'gather_multi_chunked' / state.kernel_kind == 'gather_multi_chunked_fp16'; loader surfaces N_TILE; runner keeps Phase 2's indices broadcast + single-root y readback contract",
+      "auto-pick: routes chunked when neither single nor Phase 2 fits; skips with 'fits neither single, multi, nor chunked' for the DistilBERT case"
+    ],
+    "full_suite": "433 passed, 4 skipped (was 413 passed, 4 skipped before Phase 3)"
+  },
+
+  "_caveats": [
+    "Chunked kernel hasn't been simfab-verified end-to-end. The compile contract mirrors Phase 2 (same modules, same task-chain pattern) so the structural test coverage gives reasonable confidence, but a real simfab smoke at e.g. V=2048 D=64 N=16 N_TILE=4 P_col=16 is queued.",
+    "DistilBERT-scale Gather still falls back to host. The on-PE y[N*D] = 24 KB at N=16 D=768 is the new bottleneck. Phase 4 would split: root PE holds y, non-root PEs allocate only y_local (tile-sized). That requires conditional buffer sizing per PE which CSL's static layout doesn't directly support — likely needs a separate root-PE program or a y-streaming protocol.",
+    "Cycle overhead vs Phase 2 at shapes both fit: chunking adds N_TILES-1 extra reduce_fadds setup + downcast loops. Tile count N_TILES = N/N_TILE. At N_TILE=N (single tile) overhead is zero; at N_TILE=1 (max chunking) overhead is N reduces.",
+    "Picker preference order (smallest P first, then largest N_TILE at that P) optimizes for fabric width first, cycle count second. The right tradeoff is hardware-dependent; current heuristic mirrors the Phase 2 picker's smallest-P preference.",
+    "The N_TILE candidates list is {1,2,4,8,16,32,64} — fixed at module level. Models with N not divisible by any of these (e.g. N=7) fall back to N_TILE=1 if it fits, otherwise None."
+  ],
+
+  "_next": [
+    "Phase 4: simfab smoke through the pool at V=4096 D=128 N=32 (Phase 3 wins) and V=2048 D=64 N=16 (Phase 2 wins). End-to-end correctness vs numpy take + tsc capture.",
+    "Phase 5: lift the y[N*D] on-non-root-PEs constraint to unlock DistilBERT scale. Either a root-PE-only y allocation, or per-tile streaming back to host.",
+    "Cross-cutting: refine picker preference (smallest P_col vs smallest cycles trade) once we have silicon data."
+  ],
+
+  "_repro": [
+    "python -m pytest tests/test_v165_day18_gather_multi_chunked_wiring.py -v",
+    "python -m pytest tests/ -q   # 433 passed, 4 skipped"
+  ]
+}

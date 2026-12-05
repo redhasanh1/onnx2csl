@@ -1,0 +1,358 @@
+{
+  "profiles": [
+    "C:\\Documents In C local\\project1\\benchmarks\\profile_distilbert_lnpe.json",
+    "C:\\Documents In C local\\project1\\benchmarks\\profile_smollm.json",
+    "C:\\Documents In C local\\project1\\benchmarks\\profile_vit_lnpe.json"
+  ],
+  "ranked": [
+    {
+      "op": "Gemm",
+      "appearances": 3,
+      "total_wall_ms": 2441.681699999999,
+      "total_count": 298,
+      "best_gap_x": null,
+      "rois": [
+        "medium",
+        "medium",
+        "medium"
+      ],
+      "ort_op_types": [],
+      "score": 1220.8408499999996
+    },
+    {
+      "op": "Erf",
+      "appearances": 2,
+      "total_wall_ms": 215.55689999999998,
+      "total_count": 19,
+      "best_gap_x": null,
+      "rois": [
+        "medium",
+        "high"
+      ],
+      "ort_op_types": [],
+      "score": 215.55689999999998
+    },
+    {
+      "op": "Gather",
+      "appearances": 3,
+      "total_wall_ms": 166.7425,
+      "total_count": 3,
+      "best_gap_x": null,
+      "rois": [
+        "medium",
+        "medium",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 83.37125
+    },
+    {
+      "op": "Add",
+      "appearances": 3,
+      "total_wall_ms": 93.87110000000003,
+      "total_count": 132,
+      "best_gap_x": null,
+      "rois": [
+        "medium",
+        "low",
+        "medium"
+      ],
+      "ort_op_types": [],
+      "score": 46.93555000000001
+    },
+    {
+      "op": "MatMul",
+      "appearances": 3,
+      "total_wall_ms": 57.1713,
+      "total_count": 97,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low",
+        "medium"
+      ],
+      "ort_op_types": [],
+      "score": 28.58565
+    },
+    {
+      "op": "Softmax",
+      "appearances": 3,
+      "total_wall_ms": 25.789399999999997,
+      "total_count": 48,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low",
+        "medium"
+      ],
+      "ort_op_types": [],
+      "score": 12.894699999999998
+    },
+    {
+      "op": "Mul",
+      "appearances": 3,
+      "total_wall_ms": 55.71569999999998,
+      "total_count": 278,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 5.571569999999998
+    },
+    {
+      "op": "RmsNorm",
+      "appearances": 1,
+      "total_wall_ms": 50.30839999999998,
+      "total_count": 61,
+      "best_gap_x": 169.73818124082092,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 5.030839999999998
+    },
+    {
+      "op": "LayerNorm",
+      "appearances": 2,
+      "total_wall_ms": 39.52460000000001,
+      "total_count": 39,
+      "best_gap_x": 113.30901131753149,
+      "rois": [
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 3.9524600000000008
+    },
+    {
+      "op": "Div",
+      "appearances": 2,
+      "total_wall_ms": 26.245599999999992,
+      "total_count": 37,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 2.6245599999999993
+    },
+    {
+      "op": "Transpose",
+      "appearances": 3,
+      "total_wall_ms": 15.133999999999999,
+      "total_count": 224,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 1.5133999999999999
+    },
+    {
+      "op": "Sigmoid",
+      "appearances": 1,
+      "total_wall_ms": 13.067500000000003,
+      "total_count": 30,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 1.3067500000000003
+    },
+    {
+      "op": "ResidualAdd",
+      "appearances": 3,
+      "total_wall_ms": 9.264100000000001,
+      "total_count": 186,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.9264100000000002
+    },
+    {
+      "op": "Concat",
+      "appearances": 2,
+      "total_wall_ms": 6.6893,
+      "total_count": 122,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.66893
+    },
+    {
+      "op": "Conv",
+      "appearances": 1,
+      "total_wall_ms": 4.5186,
+      "total_count": 1,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.45186000000000004
+    },
+    {
+      "op": "Where",
+      "appearances": 2,
+      "total_wall_ms": 2.9919000000000002,
+      "total_count": 7,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.29919
+    },
+    {
+      "op": "Reshape",
+      "appearances": 3,
+      "total_wall_ms": 2.823299999999999,
+      "total_count": 255,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.2823299999999999
+    },
+    {
+      "op": "Expand",
+      "appearances": 2,
+      "total_wall_ms": 2.1026000000000002,
+      "total_count": 62,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.21026000000000003
+    },
+    {
+      "op": "Split",
+      "appearances": 1,
+      "total_wall_ms": 1.3622999999999996,
+      "total_count": 12,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.13622999999999996
+    },
+    {
+      "op": "Slice",
+      "appearances": 1,
+      "total_wall_ms": 1.2708000000000002,
+      "total_count": 121,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.12708000000000003
+    },
+    {
+      "op": "ScatterND",
+      "appearances": 1,
+      "total_wall_ms": 1.2102,
+      "total_count": 1,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.12102
+    },
+    {
+      "op": "Unsqueeze",
+      "appearances": 1,
+      "total_wall_ms": 1.2089,
+      "total_count": 64,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.12089000000000001
+    },
+    {
+      "op": "Neg",
+      "appearances": 1,
+      "total_wall_ms": 0.9049999999999999,
+      "total_count": 60,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.0905
+    },
+    {
+      "op": "Equal",
+      "appearances": 2,
+      "total_wall_ms": 0.8234000000000001,
+      "total_count": 2,
+      "best_gap_x": null,
+      "rois": [
+        "low",
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.08234000000000002
+    },
+    {
+      "op": "Cast",
+      "appearances": 1,
+      "total_wall_ms": 0.3506,
+      "total_count": 2,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.03506
+    },
+    {
+      "op": "Cos",
+      "appearances": 1,
+      "total_wall_ms": 0.020300000000000002,
+      "total_count": 1,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.00203
+    },
+    {
+      "op": "Sin",
+      "appearances": 1,
+      "total_wall_ms": 0.010199999999999999,
+      "total_count": 1,
+      "best_gap_x": null,
+      "rois": [
+        "low"
+      ],
+      "ort_op_types": [],
+      "score": 0.0010199999999999999
+    }
+  ]
+}

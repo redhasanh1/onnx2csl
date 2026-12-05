@@ -1,0 +1,40 @@
+// Probe 2: what cb16 arithmetic builtins exist?
+// Host I/O stays f16 (cb16 isn't RPC-exportable). Internal compute in cb16.
+
+param memcpy_params;
+const D: i16 = 16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var x_f16: [D] f16 align(16);
+var y_f16: [D] f16 align(16);
+var scratch_cb: [D] cb16 align(16);
+
+var x_ptr: [*]f16 = &x_f16;
+var y_ptr: [*]f16 = &y_f16;
+
+const x_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &x_f16,  .extent = D });
+const y_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &y_f16,  .extent = D });
+const cb_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scratch_cb, .extent = D });
+
+fn main() void {
+  // 1. Element-wise cast f16 -> cb16 via scalar loop
+  var i: i16 = 0;
+  while (i < D) : (i += 1) {
+    scratch_cb[i] = @as(cb16, x_f16[i]);
+  }
+  // 2. Vector mac in cb16: scratch_cb = scratch_cb * scratch_cb + scratch_cb
+  //    (Try @fmach first; that's the f16 fmac, may overload for cb16.)
+  @fmach(cb_dsd, cb_dsd, cb_dsd, @as(cb16, 1.0));
+  // 3. Cast back cb16 -> f16
+  i = 0;
+  while (i < D) : (i += 1) {
+    y_f16[i] = @as(f16, scratch_cb[i]);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(main);
+}

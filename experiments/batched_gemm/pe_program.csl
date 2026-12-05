@@ -1,0 +1,99 @@
+// pe_program_batched_gemm.csl — wafer-parallel 1-Gemm + ReLU per slice.
+// v1.70 Day 3.
+//
+// Each PE at (Px, Py) is at position Px in slice Py.
+// All slices share the same W (broadcast at session start to every row);
+// each slice gets its own x (per-row memcpy_h2d_rowbcast).
+//
+// Per-PE compute:
+//     y_local = ReLU(W_local @ x + b_local)
+// where W_local is M_per_pe rows of the full W (stored column-major)
+// and y_local is M_per_pe outputs covering rows [Px*M_per_pe, (Px+1)*M_per_pe).
+//
+// Day 3 adds tsc_start/tsc_end around the compute body so the sweep
+// can measure cycles_max(B) and prove (or disprove) inter-slice
+// independence at the perf level — Day 2 only proved it at the
+// compute level.
+//
+// Note on ReLU: scalar loop, not @fmaxh. CSL 2.10 doesn't expose a
+// DSD vec-max-with-zero builtin (verified across the repo — even the
+// shipped pipelined fp16 gemm uses a scalar loop). Skipping the swap
+// per feedback_skip_try_first_for_trivial_fallback: ~M_per_pe scalar
+// cycles against ~K * M_per_pe / 4 fmach cycles is in the noise.
+
+param memcpy_params;
+
+param M_per_pe: i16;
+param K:        i16;
+param slice_id: u16;     // 0..batch_size-1 (= Py); not used in compute,
+                         //   kept for runtime debugging / future routing
+param pe_in_slice: u16;  // 0..width-1 (= Px); same
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Per-PE storage. W and b are STATIC (staged once at session load).
+// x is per-call (different per slice). y is per-call output.
+var W: [@as(i32, M_per_pe) * @as(i32, K)]f16 align(16);
+var b: [M_per_pe]f16 align(16);
+var x: [K]f16 align(16);
+var y: [M_per_pe]f16 align(16);
+
+var W_ptr: [*]f16 = &W;
+var b_ptr: [*]f16 = &b;
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &b, .extent = M_per_pe });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = M_per_pe });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // y = W @ x  (column-major DSD walk, same as v1.51 gemm_fp16.csl)
+  var W_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W, .extent = M_per_pe });
+
+  // Initialize y to 0.
+  var i: i16 = 0;
+  while (i < M_per_pe) : (i += 1) {
+    y[i] = @as(f16, 0.0);
+  }
+
+  for (@range(i16, K)) |k| {
+    @fmach(y_dsd, y_dsd, W_col_dsd, x[k]);
+    W_col_dsd = @increment_dsd_offset(W_col_dsd, M_per_pe, f16);
+  }
+
+  // y += b
+  @faddh(y_dsd, y_dsd, b_dsd);
+
+  // ReLU: scalar loop (see note at top — no DSD primitive available
+  // in CSL 2.10).
+  var j: i16 = 0;
+  while (j < M_per_pe) : (j += 1) {
+    if (y[j] < @as(f16, 0.0)) {
+      y[j] = @as(f16, 0.0);
+    }
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W_ptr, "W");
+  @export_symbol(b_ptr, "b");
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

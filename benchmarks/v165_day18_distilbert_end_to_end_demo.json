@@ -1,0 +1,160 @@
+{
+  "version": "v1.65 Day 18 — DistilBERT end-to-end demo",
+  "experiment": "Real DistilBERT routes through the full Day 11-18 on-PE kernel stack via a single --auto invocation",
+  "_status": "DEMO READY. Single command produces a build directory with 22 / 132 manifest steps routed on-PE: 6 FusedMlp blocks (32x32=1024 PE GELU 2D kernel) + 12 FusedLnAdd + 2 LN + 1 Gather (Phase 5 host-tiled at P_col=2048) + 1 GELU. Only attention MatMul, Softmax, and structural data-movement ops left host.",
+
+  "_command": "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --auto --auto-seq-len 16 --output build/distilbert_v165_phase5/",
+
+  "_auto_picks_logged": [
+    "layernorm_on_pe + seq_len=16",
+    "gelu_on_pe + shape=(16, 768)",
+    "gather_on_pe multi-PE host-tiled P_col=2048 N_HOST_TILE=1 (16 host launches) + shape=(30522, 768, 16)",
+    "fused_mlp_on_pe + 2d (batch=16) + allow_gelu",
+    "ln_add_on_pe (Add->LN pattern present)"
+  ],
+
+  "model": {
+    "path": "public_models/distilbert_simp.onnx",
+    "architecture": "DistilBERT base (6 transformer layers, hidden=768, intermediate=3072, heads=12, vocab=30522)",
+    "input_shape": "(1, 16) input_ids",
+    "exported_via": "Hugging Face transformers -> ONNX -> simplified",
+    "dtype_target": "fp16"
+  },
+
+  "auto_pick_changes_landed_in_this_commit": [
+    "_auto_pick now coalesces Gemm+Add(bias) in a speculative pre-pass so it can detect the post-coalesce Gemm-act-Gemm pattern in raw DistilBERT/BERT/GPT IRs (where nn.Linear exports as MatMul+Add).",
+    "_auto_pick detects GeluLayer between Gemms (in addition to ReluLayer), surfaces fused_mlp_allow_gelu=True. __main__.py threads it through to parse().",
+    "_auto_pick detects raw ResidualAdd/BinaryOp(Add)->LayerNorm pattern for ln_add_on_pe (was previously only firing on already-folded FusedLnAddLayer).",
+    "_emit_manifest accepts fused_mlp_2d_on_pe + fused_mlp_2d_batch and threads them into the FusedMlp manifest branch so each step's on_pe/kernel_kind/B/P_row/P_col/H_per_pe/I_per_pe fields are populated for inspection."
+  ],
+
+  "manifest_op_coverage": {
+    "_table": [
+      "OP                 | TOTAL | ON-PE | HOST",
+      "Gemm               |    26 |     0 |   26",
+      "Reshape            |    26 |     0 |   26",
+      "Transpose          |    24 |     0 |   24",
+      "MatMul             |    12 |     0 |   12",
+      "FusedLnAdd         |    12 |    12 |    0",
+      "Div                |     6 |     0 |    6",
+      "Where              |     6 |     0 |    6",
+      "Softmax            |     6 |     0 |    6",
+      "FusedMlp           |     6 |     6 |    0",
+      "LayerNorm          |     2 |     2 |    0",
+      "Expand             |     2 |     0 |    2",
+      "Gather             |     1 |     1 |    0",
+      "Add                |     1 |     0 |    1",
+      "Equal              |     1 |     0 |    1",
+      "Gelu               |     1 |     1 |    0",
+      "TOTALS              |   132 |    22 |  110"
+    ],
+    "compute_heavy_breakdown": {
+      "on_pe_compute_steps": {
+        "FusedMlp":   6,
+        "FusedLnAdd": 12,
+        "LayerNorm":   2,
+        "Gather":      1,
+        "Gelu":        1,
+        "_total":     22
+      },
+      "host_compute_steps": {
+        "Gemm":    "26 (attention Q/K/V/O projections per layer x6 + 1 vocab-transform + 1 vocab-projector)",
+        "MatMul":  "12 (Q@K^T and P@V per layer x6 — runtime-two-activation; on-PE needs Day 17 attention fold)",
+        "Softmax":  6,
+        "Div":      "6 (attention scale factor)",
+        "Where":    "6 (attention mask)"
+      },
+      "structural_steps_no_compute": {
+        "Reshape": 26, "Transpose": 24, "Expand": 2, "Add": 1, "Equal": 1
+      }
+    }
+  },
+
+  "per_step_kernel_meta": {
+    "FusedMlp": {
+      "in_dim": 768, "inter_dim": 3072, "out_dim": 768,
+      "activation": "gelu",
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32, "P_col": 32,
+      "H_per_pe": 24, "I_per_pe": 96,
+      "_pe_count": 1024,
+      "_count": 6,
+      "_source": "onnx2csl/kernels/mlp_block_2d_f16_gelu.csl + matching layout (Day 18 #1c Phase 2 GELU kernel)"
+    },
+    "FusedLnAdd": {
+      "D": 768,
+      "kernel_buckets": [16],
+      "kernel_N": 16,
+      "epsilon": 1e-12,
+      "_count": 12,
+      "_source": "onnx2csl/kernels/ln_add_f16.csl (Day 11 fused Add+LayerNorm)"
+    },
+    "LayerNorm": {
+      "D": 768,
+      "kernel_buckets": [16],
+      "_count": 2,
+      "_source": "onnx2csl/kernels/layernorm_f16.csl (Day 19 DSD-vectorized)"
+    },
+    "Gather": {
+      "kernel_kind": "gather_multi_host_tiled",
+      "V": 30522, "D": 768,
+      "N_HOST": 16, "N_HOST_TILE": 1,
+      "P_col": 2048, "V_per_pe": 15,
+      "_padded_V": 30720,
+      "_host_launches_per_call": 16,
+      "_count": 1,
+      "_source": "onnx2csl/kernels/gather_multi_f16.csl compiled with N := N_HOST_TILE (Day 18 #3 Phase 5)"
+    },
+    "Gelu": {
+      "shape": [16, 768],
+      "_count": 1,
+      "_source": "onnx2csl/kernels/gelu_f16.csl (Day 10 polynomial GELU)"
+    }
+  },
+
+  "what_the_demo_shows": [
+    "End-to-end ONNX -> parser fold -> emit_cnn -> manifest with on-PE routing decisions for every compute layer in DistilBERT.",
+    "The full Day 11 / 16 / 17 / 18 kernel stack works on a real model. Not synthetic test fixtures.",
+    "--auto fires correctly: from a single CLI invocation, the picker derives shapes, picks 2D vs 1D MLP, allows GELU activation, escalates Gather through the 4-step dispatch ladder to host-tiled at DistilBERT vocab.",
+    "Per-step kernel metadata is fully populated. A reviewer can `cat manifest.json` and see every kernel choice + tile dim.",
+    "1024 PEs allocated per FusedMlp block x 6 blocks = 6,144 PEs for FFN. Plus 2048 PEs for Gather. Plus per-layer LN/FusedLnAdd strips."
+  ],
+
+  "what_is_still_host": {
+    "Gemm_26": "Attention Q/K/V/O projections (768->768 each) + 2 final projections. Single-row Gemm kernel handles these on-PE but emit_cnn doesn't auto-route Gemm individually yet — the auto-pick wires fused-MLP / SUMMA / batched paths but plain per-Gemm on-PE is opt-in via per-flag. Easy follow-up.",
+    "MatMul_12": "Q@K^T and P@V — runtime-two-activation matmuls. Need the Day 17 attention-fold + matmul-on-pe routing. Wireable when fused-attention shape is auto-derived.",
+    "Softmax_6": "Kernel exists (softmax_fp16.csl) but auto-pick doesn't surface softmax_on_pe. The auto-pick TODO entry mentioned 'attention head dims need shape propagation from IR' — same blocker as MatMul.",
+    "Div_Where_6_6": "Attention mask + scale factor. Elementwise; trivial on-PE wiring but no kernel exists; host numpy is fine.",
+    "Structural_53": "Reshape (26) + Transpose (24) + Expand (2) + Add (1) + Equal (1). Zero compute (memory layout / shape ops); always host."
+  },
+
+  "_what_the_silicon_review_can_check": [
+    "`build/distilbert_v165_phase5/manifest.json` — every step's op, on_pe, kernel_kind, per-step shape.",
+    "`build/distilbert_v165_phase5/fused_mlp_0/meta.json` (and 1..5) — per-MLP kernel kind + tile dims.",
+    "`build/distilbert_v165_phase5/gather_0/meta.json` — Phase 5 host-tiled meta (kernel_N=1, N_HOST=16, P_col=2048, V_per_pe=15).",
+    "`build/distilbert_v165_phase5/fused_ln_add_*/meta.json` — Day 11 kernel meta for each of the 12 fused Add+LN sites.",
+    "`build/distilbert_v165_phase5/commands.sh` per kernel dir — exact cslc invocation. Reviewer can compile each independently."
+  ],
+
+  "_caveats": [
+    "This is the EMIT side. End-to-end runtime through the pool driver hasn't been simfab-verified at full DistilBERT scale — each on-PE kernel has its own simfab smoke at smaller shapes (Day 11, 16-3, 18-1) and the wiring is structurally tested by the 453-test suite, but a single forward pass through the assembled DistilBERT manifest is queued for silicon access (~2026-05-15).",
+    "Gemm-on-pe isn't auto-routed. Adding it would shift ~26 more host Gemm steps to on-PE — easy follow-up but not in this demo.",
+    "MatMul (Q@K^T, P@V) + Softmax are the biggest remaining cycle costs and require attention-fold + shape propagation. Day 17 #1b documented the design; not wired through --auto.",
+    "Total fabric pressure if every block runs concurrently: 6 x 1024 + 2048 + LN strips approximately 8200 PEs reserved. WSE-2 has 750K PEs, so this is comfortable; multi-instance scheduling stays open."
+  ],
+
+  "_next": [
+    "Gemm auto-pick: surface single-row Gemm on-PE for the 26 attention/projection Gemms. Adds 26 on-PE steps for ~0 effort.",
+    "Attention fold (Day 17 #1b): detect Q@K^T -> Softmax -> P@V and route through fused_attention_f16.csl. Drops 12 MatMul + 6 Softmax + 6 Div + 6 Where to on-PE in one fold.",
+    "Real forward pass on silicon: orchestrator + pool drivers + simfab to land cycle numbers per layer + end-to-end wall-time.",
+    "Cross-cutting: --auto could also auto-pick batch_parallel / SUMMA paths for B>1 inferences."
+  ],
+
+  "_repro": [
+    "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --auto --auto-seq-len 16 --output build/distilbert_v165_phase5/",
+    "python -c \"import json; m=json.load(open('build/distilbert_v165_phase5/manifest.json')); print(sum(1 for s in m['steps'] if s.get('on_pe')), '/', len(m['steps']), 'steps on-PE')\""
+  ],
+
+  "_full_suite": "453 passed, 4 skipped (unchanged through this commit — manifest-side and auto-pick changes are backwards-compatible)."
+}

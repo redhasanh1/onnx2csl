@@ -1,0 +1,62 @@
+{
+  "version": "v1.65 Day 11.5",
+  "experiment": "Fused (Add + LayerNorm) end-to-end wall-time vs unfused, on tiny Gemm->Add->LN model.",
+  "model": {
+    "shape": "x[1, 64], r[1, 64] -> Gemm(64->64) -> Add -> LayerNorm -> y[1, 64]",
+    "D": 64,
+    "dtype": "fp16",
+    "onnx_path": "/tmp/d11_5_measurement/tiny_addln.onnx",
+    "_built_by": "/tmp/d11_5_measurement/build_tiny_addln_onnx.py"
+  },
+  "legacy_path": {
+    "_command": "python -m onnx2csl tiny_addln.onnx --cnn --dtype fp16 --layernorm-on-pe --layernorm-seq-len 1 --output build_legacy/",
+    "build_dirs_with_kernels": [
+      "gemm_0",
+      "layernorm_0"
+    ],
+    "_runtime": "Gemm (on-PE) + ResidualAdd (numpy host) + LayerNorm (on-PE)",
+    "n_pool_sessions": 2,
+    "n_kernel_launches_on_pe": 2,
+    "n_host_ops": 1,
+    "wall_time_s": 8.656975929159671
+  },
+  "fused_path": {
+    "_command": "python -m onnx2csl tiny_addln.onnx --cnn --dtype fp16 --ln-add-on-pe --layernorm-seq-len 1 --output build_fused/",
+    "build_dirs_with_kernels": [
+      "gemm_0",
+      "fused_ln_add_0"
+    ],
+    "_runtime": "Gemm (on-PE) + FusedLnAdd (on-PE, both Add and LN inside one launch)",
+    "n_pool_sessions": 2,
+    "n_kernel_launches_on_pe": 2,
+    "n_host_ops": 0,
+    "wall_time_s": 8.645861848024651
+  },
+  "result": {
+    "speedup_wall_time": 1.0012854798434652,
+    "wall_time_saved_s": 0.01111408113501966,
+    "max_abs_err": 0.0009765625,
+    "mean_abs_err": 3.4332275390625e-05,
+    "bit_identical": false
+  },
+  "_status": "MEASURED. Wall-time delta is essentially zero (1.0013x, 11 ms saved out of 8.6 s). Both paths spawn 2 apptainer pool sessions; mount cost dominates and is identical. Outputs match within 9.77e-4 (under the 0.1 argmax-stable bar) but are NOT bit-identical — legacy does the residual Add in f32 numpy and casts the sum into f16 inside the LN kernel; fused casts both inputs to f16 separately and does the Add in f16 inside the kernel. Different cast points, ~1 ULP per element. The kernel works end-to-end through emit_cnn (this run validated that); the silicon-relevant on-PE delta (+66 cyc) was measured in v1.65 Day 11.",
+
+  "_why_walltime_is_flat_on_simfab": [
+    "Both paths run 2 apptainer pool sessions (one per kernel layer_dir). Apptainer mount + Simfabric startup is ~3.5 s per session and dominates the wall clock.",
+    "The per-call savings is the host-side ResidualAdd numpy op (~1 us at D=64) plus one buffer materialization. At D=64 + 1 call this is invisible against ~8 s of mount cost.",
+    "The wall-time picture would change with: (a) --serve mode amortizing mount across N calls, (b) a deeper transformer-like model with many Add->LN pairs so savings compound, (c) larger D so the host numpy Add becomes non-trivial."
+  ],
+
+  "_what_this_measures": [
+    "User-facing wall time of `python -m onnx2csl ... && python run.py --input ...` for both paths.",
+    "Total apptainer mount cost is approximately equal: both paths have 2 pool sessions (Gemm + LN-or-FusedLnAdd), so the dominant simfab cost is shared.",
+    "What the fused path actually saves at scale: the host-side ResidualAdd numpy step + one buffer materialization. At D=64 the numpy add is negligible (~1us); at full transformer sizes (D=768, seq=128 -> 98K elements per call x 24 fusions per inference) it grows.",
+    "The dominant on-PE cycle delta was measured separately in v1.65 Day 11: +66 cyc per fusion for the in-place residual fold. That's the silicon-relevant number; this measurement is the wall-time complement and shows that simfab-overhead-dominated wall time doesn't expose the per-call delta."
+  ],
+  "_caveats": [
+    "Single-call measurement, no warmup loop. simfab spawn overhead is large and constant; running N iterations would amortize it.",
+    "Wall-time delta on simfab is likely small (a few percent) since both paths spawn the same number of apptainer instances. The real silicon win is the eliminated host roundtrip per fusion, which grows linearly with transformer depth."
+  ],
+  "_repro": "python experiments/ln_add_measurement/measure.py --D 64",
+  "_next": "Day 12-13: Gather on-PE."
+}

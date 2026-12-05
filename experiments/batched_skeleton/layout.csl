@@ -1,0 +1,30 @@
+// Smoke layout — copy of onnx2csl/kernels/layout_batched.csl.
+
+param batch_size: u16;
+param width:      u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = width,
+  .height = batch_size,
+});
+
+layout {
+  @set_rectangle(width, batch_size);
+
+  var Px: u16 = 0;
+  while (Px < width) : (Px += 1) {
+    var Py: u16 = 0;
+    while (Py < batch_size) : (Py += 1) {
+      const memcpy_params = memcpy.get_params(Px);
+      @set_tile_code(Px, Py, "pe_program.csl", .{
+        .memcpy_params = memcpy_params,
+        .width = width,
+        .slice_id = Py,
+        .pe_in_slice = Px,
+      });
+    }
+  }
+
+  @export_name("Y", [*]u16, true);
+  @export_name("main", fn()void);
+}

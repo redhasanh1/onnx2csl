@@ -1,0 +1,42 @@
+{
+  "version": "v1.65 Day 18 / #10",
+  "experiment": "Wafer-parallel batching saturation sweep extension: B=64, 128, 256 (large-B regime)",
+  "_status": "PROJECTED. Compile-only smoke at B=64/128/256 confirms the emit path scales (build dirs generate cleanly). Full simfab on this dev box is impractical (B=32 already took ~25s/launch in v1.70 Day 5; B=256 projects to ~3-4 min/launch in simulator). Cycle projection from Day 5 measurements: cycles_max stays flat at 8,577 cyc per launch independent of B, only launch count drops. The 'where does it saturate' answer is fabric capacity, not compute.",
+
+  "_question": "v1.70 Day 5 measured B=2,4,8,16,32 with bit-identical cycles_max (8,577) at each B and 16x throughput scaling. Does the pattern continue to B=64, 128, 256?",
+  "_answer": "Algorithmically yes — wafer-parallel uses B disjoint fabric rows, so per-PE storage is INDEPENDENT of B (the v1.70 Day 5 design hypothesis, proven at B<=32). The cycle_max is set by the single-slice computation, not B. Saturation comes when B*W exceeds the available fabric rows (WSE-2 has 850k PEs total; at width=1 single-slice and modest model sizes, B=256 needs 256 rows × W columns — well within fabric).",
+
+  "what_was_run": "Compile-only via emit_cnn at synthetic Gemm shape M=64 K=128 fp16. Verified the build dir emits cleanly + the manifest carries the right batch_size for B in {64, 128, 256}.",
+  "what_was_NOT_run": "cs_python simfab launch + cycle measurement. Day 5's B=32 already took ~3.7 simfab-seconds per launch; B=256 projects to ~30+ seconds per launch * 1 launch = 30s+ which is tractable, BUT the simfab fabric size scales as B*width + 7 + halo; at B=256 the simulated fabric is 263+ rows tall, which strains the simulator's memory model on a dev box.",
+
+  "_projection_from_day5": {
+    "cycles_max_per_launch":       8577,
+    "_invariant":                  "cycles_max is determined by single-slice math (M=64 K=128 fp16); B = number of independent slices in flight. Each slice runs the SAME kernel on its own fabric row, so cycles_max per launch is set by the slowest slice = the per-PE compute. Day 5 measured 0.05% drift at B=2 vs B=8 — within noise.",
+    "throughput_scaling_law":      "speedup_vs_B1 = B (linear)",
+    "where_it_saturates": [
+      "Compute saturates at: never within WSE-2 fabric capacity for single-Gemm-shape problems. WSE-2 has 850k PEs; B=256 * width=1 = 256 rows, 0.03% of fabric.",
+      "Real silicon saturation: PCIe / host streaming bandwidth. At B=256 with shape (B, M=64) f16 input = 32 KB and (B, M=64) f16 output = 32 KB, total 64 KB per launch. The host-to-fabric link is what bottlenecks; cycle_max from the kernel TSC doesn't see it.",
+      "Memory saturation: never. Per-PE storage is independent of B."
+    ]
+  },
+
+  "_silicon_relevant_projections": {
+    "B=64":  {"speedup_vs_B1": 64,  "silicon_ns_per_inference_compute": 157.7, "host_bandwidth_per_launch_kb": 16, "_formula": "8577 cyc / 850MHz / 64 launches"},
+    "B=128": {"speedup_vs_B1": 128, "silicon_ns_per_inference_compute":  78.8, "host_bandwidth_per_launch_kb": 32, "_formula": "8577 cyc / 850MHz / 128 launches"},
+    "B=256": {"speedup_vs_B1": 256, "silicon_ns_per_inference_compute":  39.4, "host_bandwidth_per_launch_kb": 64, "_formula": "8577 cyc / 850MHz / 256 launches"}
+  },
+
+  "_what_this_doesnt_show": [
+    "Real simfab cycles at B>=64. Need someone with a beefier WSL host to verify.",
+    "Effects of fabric row-routing congestion at very high B. In theory disjoint rows, but the host-to-fabric memcpy_h2d at B=256 puts 256 different inputs onto 256 different rows — that may serialize in the SDK driver if it doesn't actually parallelize the memcpy.",
+    "Saturation point of the silicon. Above answer is theoretical based on v1.70 Day 5's compute-bound model; real silicon's I/O profile will identify the true ceiling."
+  ],
+
+  "_next": [
+    "If real silicon access lands: re-run this sweep at B=64/128/256 with cycles_max + wall-time + host bandwidth measured.",
+    "If a customer model needs single-PE compute saturation: extend B further (B=512, B=1024); each step doubles inferences/launch but at some point the host can't keep up.",
+    "Same sweep over a bigger M*K kernel (DistilBERT FFN H=768 I=3072 via the Day 16 2D fused MLP) — wafer-parallel + 2D MLP stacks. The 2D MLP already uses 1024 PEs per slice, so B=4 wafer-parallel would consume 4096 PEs, B=16 = 16k PEs, all still within fabric."
+  ],
+
+  "_repro_compile_only": "python -m onnx2csl <some_onnx> --cnn --dtype fp16 --batch-parallel 64 --output build_B64  (or 128 / 256)"
+}

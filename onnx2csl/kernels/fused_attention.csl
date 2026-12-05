@@ -1,0 +1,235 @@
+// fused_attention.csl — Q @ K^T + Softmax + (P @ V) on one PE in
+// one launch. v1.42.
+//
+// Sidesteps the v1.41 multi-simfab limit (separate sessions per
+// kernel kind crash on the simulator): one CSL kernel, one
+// SdkRuntime, one launch -> attention block done. On real silicon
+// this is also the right architecture (one mount + many launches)
+// but here it's also the only sim path that works for full attention.
+//
+// Algorithm (per PE, one Q row):
+//
+//     1) scores[m]    = sum_k Q[k] * K_t[k, m]               for m in 0..N_k
+//     2) scores       = scores * inv_sqrt(d_k)
+//     3) m_max        = max(scores)
+//     4) scores       = clamp(scores - m_max, -K_clamp, 0)
+//     5) acc          = poly_exp(scores)                     [degree-9 poly]
+//     6) sum_e        = sum(acc)
+//     7) probs        = acc / sum_e                          (write back to scores buf)
+//     8) y[d]         = sum_m probs[m] * V[m, d]             for d in 0..d_v
+//
+// K is stored TRANSPOSED at each PE (K_t shape [d_k, N_k] in row-major
+// order) so K_t[k, :] is contiguous -> mem1d_dsd. Host side
+// pre-transposes K before memcpy.
+//
+// Storage per PE at (N_k=64, d_k=d_v=64):
+//   Q:        d_k * 4              = 256 B
+//   K_t:      d_k * N_k * 4        = 16 KB
+//   V:        N_k * d_v * 4        = 16 KB
+//   scores:   N_k * 4              = 256 B
+//   acc:      N_k * 4              = 256 B   (Horner scratch)
+//   y:        d_v * 4              = 256 B
+//   10 a_*_vec[N_k] (poly coeffs)   = 2.5 KB
+//   minK_vec[N_k]                   = 256 B
+//   ----------------------------------
+//   total                          ~ 36 KB / 48 KB           (12 KB headroom)
+
+param memcpy_params;
+
+param N_k: i16;             // seq len (cols of scores)
+param d_k: i16;             // head dim (cols of Q, rows of K_t)
+param d_v: i16;             // value dim (cols of V, rows of y)
+
+param a0_bits:  u32;
+param a1_bits:  u32;
+param a2_bits:  u32;
+param a3_bits:  u32;
+param a4_bits:  u32;
+param a5_bits:  u32;
+param a6_bits:  u32;
+param a7_bits:  u32;
+param a8_bits:  u32;
+param a9_bits:  u32;
+param negK_bits: u32;       // clamp floor (-K_clamp)
+param inv_sqrt_dk_bits: u32; // 1 / sqrt(d_k), pre-computed offline
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const math_lib  = @import_module("<math>");
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_t1    = @zeros([timestamp.tsc_size_words]u16);  // after init+scale (pre-Q@K^T)
+var tsc_t2    = @zeros([timestamp.tsc_size_words]u16);  // after Q@K^T
+var tsc_t3    = @zeros([timestamp.tsc_size_words]u16);  // after softmax (poly+sum+divide)
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);  // after p@V
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_t1_ptr:    [*]u16 = &tsc_t1;
+var tsc_t2_ptr:    [*]u16 = &tsc_t2;
+var tsc_t3_ptr:    [*]u16 = &tsc_t3;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Inputs (memcpy per call)
+// v1.46: align(16) on all data arrays — pattern borrowed from the
+// SDK's gemv example (single-tile-matvec/src/pe_matvec.csl). The
+// hope was 2 reads/cycle from distinct SRAM banks on the three
+// hot-loop access pairs: (scores, K_t-row), (scores, V-row),
+// (acc, a*_vec).
+//
+// Honest null result: measured cycle-neutral (+30 cyc out of
+// 27,614 = +0.1%, indistinguishable from TSC-checkpoint noise).
+// Either (a) cslc already does bank-aware allocation, (b) the
+// simulator doesn't model bank conflicts on this access pattern,
+// or (c) the bottleneck is the per-k @get_dsd construction cost
+// inside the matmul loops (~75% of total cycles per v1.42b
+// profile), not memory bandwidth. Kept the annotations as
+// defensive matching of SDK best practices — they don't hurt and
+// would help on a kernel where bank conflicts ARE the bottleneck.
+var Q:   [d_k]f32 align(16);            // per-PE: one Q row
+var K_t: [d_k * N_k]f32 align(16);      // K transposed: K_t[k, m] contiguous in m
+var V:   [N_k * d_v]f32 align(16);      // V row-major: V[m, d] contiguous in d
+
+// Working
+var scores: [N_k]f32 align(16);
+var acc:    [N_k]f32 align(16);
+var y:      [d_v]f32 align(16);
+
+// Polynomial broadcast vectors (compile-time-init from --params bits)
+var a0_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a0_bits));
+var a1_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a1_bits));
+var a2_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a2_bits));
+var a3_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a3_bits));
+var a4_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a4_bits));
+var a5_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a5_bits));
+var a6_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a6_bits));
+var a7_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a7_bits));
+var a8_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a8_bits));
+var a9_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a9_bits));
+var minK_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, negK_bits));
+
+var Q_ptr:   [*]f32 = &Q;
+var K_t_ptr: [*]f32 = &K_t;
+var V_ptr:   [*]f32 = &V;
+var y_ptr:   [*]f32 = &y;
+
+const scores_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scores,   .extent = N_k });
+const acc_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &acc,      .extent = N_k });
+const y_dsd      = @get_dsd(mem1d_dsd, .{ .base_address = &y,        .extent = d_v });
+const minK_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &minK_vec, .extent = N_k });
+const a0_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a0_vec, .extent = N_k });
+const a1_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a1_vec, .extent = N_k });
+const a2_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a2_vec, .extent = N_k });
+const a3_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a3_vec, .extent = N_k });
+const a4_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a4_vec, .extent = N_k });
+const a5_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a5_vec, .extent = N_k });
+const a6_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a6_vec, .extent = N_k });
+const a7_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a7_vec, .extent = N_k });
+const a8_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a8_vec, .extent = N_k });
+const a9_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a9_vec, .extent = N_k });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  const inv_sqrt_dk: f32 = @bitcast(f32, inv_sqrt_dk_bits);
+
+  // === STEP 1: scores = Q @ K^T ===
+  // scores[m] = sum_k Q[k] * K_t[k, m]
+  // With K_t row-major [d_k, N_k], K_t[k, :] is contiguous of length N_k.
+  // So for each k, scores += K_t[k, :] * Q[k]   (vec + vec*scalar via fmacs).
+
+  for (@range(i16, N_k)) |i| {
+    scores[i] = 0.0;
+  }
+  timestamp.get_timestamp(&tsc_t1);   // checkpoint: after scores zero-fill (pre-Q@K^T)
+  // v1.47: amortize the per-k DSD construction by declaring the
+  // K_t-row DSD ONCE outside the loop and stepping it via
+  // @increment_dsd_offset (same pattern as gemm.csl:84 and
+  // gemm_fp16.csl:52). The v1.42b profile showed Q@K^T at 9,806 cyc /
+  // 4096 MACs = 2.39 cyc/MAC, dominated by the per-iteration
+  // @get_dsd. This rewrite drops the construction cost.
+  var K_t_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &K_t[0],
+      .extent = N_k,
+  });
+  for (@range(i16, d_k)) |k| {
+    const q_k: f32 = Q[k];
+    @fmacs(scores_dsd, scores_dsd, K_t_row_dsd, q_k);
+    K_t_row_dsd = @increment_dsd_offset(K_t_row_dsd, N_k, f32);
+  }
+  timestamp.get_timestamp(&tsc_t2);   // checkpoint: after Q@K^T
+
+  // === STEP 2: scores *= 1/sqrt(d_k) ===
+  for (@range(i16, N_k)) |i| {
+    scores[i] = scores[i] * inv_sqrt_dk;
+  }
+
+  // === STEP 3: max reduce ===
+  var m_max: f32 = math_lib.NEGATIVE_INF_f32;
+  @fmaxs(&m_max, m_max, scores_dsd);
+
+  // === STEP 4: scores = max(scores - m_max, -K_clamp) ===
+  for (@range(i16, N_k)) |i| {
+    scores[i] = scores[i] - m_max;
+  }
+  @fmaxs(scores_dsd, scores_dsd, minK_dsd);
+
+  // === STEP 5: acc = poly_exp(scores)   degree-9 Horner ===
+  // acc = a9 * scores
+  @fmuls(acc_dsd, a9_dsd, scores_dsd);
+  // for k in 8 down to 1: acc = a_k_vec + acc; acc = acc * scores
+  @fadds(acc_dsd, a8_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a7_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a6_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a5_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a4_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a3_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a2_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a1_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_dsd);
+  @fadds(acc_dsd, a0_dsd, acc_dsd);
+
+  // === STEP 6: sum_e = sum(acc) ===
+  var sum_e: f32 = 0.0;
+  @fadds(&sum_e, sum_e, acc_dsd);
+  const inv_sum: f32 = math_lib.inv(sum_e);
+
+  // === STEP 7: scores = acc * inv_sum  (softmax probabilities) ===
+  for (@range(i16, N_k)) |i| {
+    scores[i] = acc[i] * inv_sum;
+  }
+  timestamp.get_timestamp(&tsc_t3);   // checkpoint: after softmax (probs in scores)
+
+  // === STEP 8: y = scores @ V ===
+  // y[d] = sum_m scores[m] * V[m, d]
+  // V[m, :] is contiguous of length d_v.
+  for (@range(i16, d_v)) |i| {
+    y[i] = 0.0;
+  }
+  // v1.47: same DSD-amortization for the second matmul.
+  var V_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &V[0],
+      .extent = d_v,
+  });
+  for (@range(i16, N_k)) |m| {
+    const p_m: f32 = scores[m];
+    @fmacs(y_dsd, y_dsd, V_row_dsd, p_m);
+    V_row_dsd = @increment_dsd_offset(V_row_dsd, d_v, f32);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(Q_ptr,   "Q");
+  @export_symbol(K_t_ptr, "K_t");
+  @export_symbol(V_ptr,   "V");
+  @export_symbol(y_ptr,   "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_t1_ptr,    "tsc_t1");
+  @export_symbol(tsc_t2_ptr,    "tsc_t2");
+  @export_symbol(tsc_t3_ptr,    "tsc_t3");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

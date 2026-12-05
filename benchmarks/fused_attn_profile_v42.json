@@ -1,0 +1,16 @@
+{
+  "version": "v1.42",
+  "kernel": "fused_attention.csl",
+  "shape": {"N_q": 8, "N_k": 64, "d_k": 64, "d_v": 64},
+  "phases": {
+    "init_zero_fill_scores":   {"cycles": 1321,  "pct_of_total":  4.8},
+    "QK_T_matmul":              {"cycles": 9806,  "pct_of_total": 35.5},
+    "softmax_inc_scale_max_clamp_horner_sum_div": {"cycles": 5369, "pct_of_total": 19.4},
+    "p_at_V_matmul_inc_y_init": {"cycles": 11118, "pct_of_total": 40.3},
+    "total":                    {"cycles": 27614}
+  },
+  "max_abs_err_vs_ref": 2.477e-07,
+  "_finding": "The 'init/overhead is ~62% of cycles' claim in the v1.42 commit was wrong. Actual init zero-fill of scores is only 4.8% of cycles (1,321 cyc out of 27,614). The two matmul phases (Q@K^T + p@V) total 75.8%; the softmax block is 19.4%. The fused kernel is already at ~95% real compute. The @constants([D]f32, 0.0) optimization would save ~1,300 cyc, NOT ~17K cyc as initially claimed. Not worth a day of work for ~5% improvement.",
+  "_real_bottleneck": "Per-k DSD construction inside the matmul loops. Each matmul runs ~2.5 cyc/MAC (8192 MACs in 9806-11118 cyc). Same rate as v1.39 standalone MatMul at K=64 M=128 (2.51 cyc/MAC). To improve further we'd need to either: (a) restructure the matmul inner loop to amortize DSD construction across iterations, (b) use a different algorithm (e.g. tile both matmuls into smaller chunks with shared DSD construction), or (c) accept this as the realistic per-MAC cost on this architecture and focus on other wins.",
+  "_optimization_pivot": "Init-loop optimization is NOT the next target. Higher-leverage moves: (1) wire fused_attention through emit_cnn so models actually use it (v1.43), (2) larger shapes via V sharding for full BERT-base, (3) attention-pattern detector in the parser to fold the Q@K^T+Softmax+QK@V subgraph into a single fused-attention manifest step."
+}

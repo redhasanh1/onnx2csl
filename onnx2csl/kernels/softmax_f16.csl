@@ -1,0 +1,167 @@
+// softmax_f16.csl — on-PE polynomial Softmax, mixed-precision. v1.52.
+//
+// The exp polynomial coefficients span 6+ orders of magnitude:
+//   a0 = 1.0           (normal in f16)
+//   ...
+//   a8 ≈ 2.48e-5       (subnormal in f16 — may flush)
+//   a9 ≈ 2.76e-6       (subnormal in f16 — will likely flush)
+//
+// Smallest normal f16 ≈ 6.1e-5, subnormal min ≈ 5.96e-8. So a8/a9
+// are in subnormal territory and unreliable. But their CONTRIBUTION
+// at x=-K=-8 is dominant: a9 * (-8)^9 ≈ -370 (huge!). Flushing them
+// to zero would catastrophically corrupt exp(-8). Coefficients MUST
+// stay f32; only the I/O boundary goes f16.
+//
+// Design (mirror of erf_f16.csl):
+//   - Storage at host boundary: x: [D]f16, y: [D]f16
+//   - Internal compute: x_f32, acc — both [D]f32
+//   - Coefficients: 11 [D]f32 broadcast vectors, unchanged from v1.34
+//   - Cast f16→f32 at input, run v1.34 algorithm verbatim, cast
+//     f32→f16 at output
+//
+// Per-PE storage at D=768:
+//   x[D]f16 + y[D]f16            = 3 KB
+//   x_f32[D]f32 + acc[D]f32      = 6 KB
+//   11 × const_vec[D]f32         = 33 KB
+//   total                        = 42 KB / 48 KB
+// (was 42 KB in v1.34 softmax.csl — net +0 KB because we dropped
+// the separate y[D]f32 vector; output goes directly to y[D]f16
+// via element-wise cast at the end.)
+
+param memcpy_params;
+
+param D: i16;
+param a0_bits:  u32;
+param a1_bits:  u32;
+param a2_bits:  u32;
+param a3_bits:  u32;
+param a4_bits:  u32;
+param a5_bits:  u32;
+param a6_bits:  u32;
+param a7_bits:  u32;
+param a8_bits:  u32;
+param a9_bits:  u32;
+param negK_bits: u32;
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const math_lib  = @import_module("<math>");
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Host-facing buffers (f16).
+var x: [D]f16 align(16);
+var y: [D]f16 align(16);
+
+// Internal compute buffers (f32). x_f32 holds the f16-cast input
+// after max-subtract + clamp — it is the working buffer for the
+// polynomial. acc is the Horner accumulator.
+var x_f32: [D]f32 align(16);
+var acc:   [D]f32 align(16);
+
+// Coefficient broadcast vectors stay f32.
+var a0_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a0_bits));
+var a1_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a1_bits));
+var a2_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a2_bits));
+var a3_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a3_bits));
+var a4_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a4_bits));
+var a5_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a5_bits));
+var a6_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a6_bits));
+var a7_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a7_bits));
+var a8_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a8_bits));
+var a9_vec:  [D]f32 = @constants([D]f32, @bitcast(f32, a9_bits));
+var minK_vec:[D]f32 = @constants([D]f32, @bitcast(f32, negK_bits));
+
+var x_ptr: [*]f16 = &x;
+var y_ptr: [*]f16 = &y;
+
+const x_f32_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x_f32,   .extent = D });
+const acc_dsd   = @get_dsd(mem1d_dsd, .{ .base_address = &acc,     .extent = D });
+const a0_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a0_vec,  .extent = D });
+const a1_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a1_vec,  .extent = D });
+const a2_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a2_vec,  .extent = D });
+const a3_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a3_vec,  .extent = D });
+const a4_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a4_vec,  .extent = D });
+const a5_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a5_vec,  .extent = D });
+const a6_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a6_vec,  .extent = D });
+const a7_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a7_vec,  .extent = D });
+const a8_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a8_vec,  .extent = D });
+const a9_dsd    = @get_dsd(mem1d_dsd, .{ .base_address = &a9_vec,  .extent = D });
+const minK_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &minK_vec, .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Step 0: cast f16 input → f32 internal.
+  for (@range(i16, D)) |i| {
+    x_f32[i] = @as(f32, x[i]);
+  }
+
+  // Step 1: max reduce (f32).
+  var m: f32 = math_lib.NEGATIVE_INF_f32;
+  @fmaxs(&m, m, x_f32_dsd);
+
+  // Step 2: subtract max in-place.
+  for (@range(i16, D)) |i| {
+    x_f32[i] = x_f32[i] - m;
+  }
+
+  // Step 3: clamp x_f32 = max(x_f32, minK_vec) — DSD vec-max.
+  @fmaxs(x_f32_dsd, x_f32_dsd, minK_dsd);
+
+  // Step 4: polynomial Horner. Identical body to softmax.csl v1.34.
+  @fmuls(acc_dsd, a9_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a8_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a7_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a6_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a5_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a4_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a3_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a2_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a1_dsd, acc_dsd);
+  @fmuls(acc_dsd, acc_dsd, x_f32_dsd);
+
+  @fadds(acc_dsd, a0_dsd, acc_dsd);
+
+  // Step 5: sum reduce.
+  var s: f32 = 0.0;
+  @fadds(&s, s, acc_dsd);
+
+  // Step 6: divide by s and cast f32→f16 into y in one scalar loop.
+  const inv_s: f32 = math_lib.inv(s);
+  for (@range(i16, D)) |i| {
+    y[i] = @as(f16, acc[i] * inv_s);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

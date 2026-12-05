@@ -1,0 +1,255 @@
+// mlp_block_2d_f16.csl — 2D-grid fused MLP block. v1.65 Day 16-2/16-3.
+//
+// Targets DistilBERT-scale FFN: H=768, I=3072 (4× expansion).
+// The v1.65 Day 2 width-sharded kernel (mlp_block_multi_f16.csl) has
+// a per-PE memory floor of `y1_full[INTER]` ≈ 6 KB regardless of width,
+// which forced out-of-budget compile errors at the widths needed for
+// DistilBERT (256+). This 2D variant shards BOTH M and K axes so per-
+// PE storage scales as 1/(P_row*P_col).
+//
+// Algorithm (SUMMA-style on each of the two Gemms):
+//   Grid: P_row × P_col PEs at coord (Px=col, Py=row) in collectives_2d.
+//   H_per_pe = H / P_row,  I_per_pe = I / P_col.
+//   Each PE holds:
+//     W1[H_per_pe, I_per_pe] row-major (this PE's tile of W1[H, I])
+//     W2[I_per_pe, H_per_pe] row-major (this PE's tile of W2[I, H])
+//     b1[I_per_pe] (column-shared — every PE in column c has same b1)
+//     b2[H_per_pe] (row-shared    — every PE in row r has same b2)
+//     x[B, H_per_pe]   (row-shared:  every PE in row r has same x slice)
+//     z1[B, I_per_pe]  (col-replicated after Phase 2 reduce + broadcast)
+//     z2[B, H_per_pe]  (row-replicated after Phase 5 reduce + broadcast)
+//
+//   Phase 1 (local Gemm1):   partial_f32[b,j] = sum_k x[b,k] * W1[k,j]
+//   Phase 2a (row-reduce):   mpi_y.reduce_fadds  -> root=0 has full sum
+//   Phase 2b (row-broadcast):mpi_y.broadcast     -> every PE in col has sum
+//   Phase 3 (b1 + ReLU):     z1 = relu(downcast(partial_f32) + b1)
+//   Phase 4 (local Gemm2):   partial_f32[b,j] = sum_k z1[b,k] * W2[k,j]
+//   Phase 5a (col-reduce):   mpi_x.reduce_fadds  -> root=0 has full sum
+//   Phase 5b (col-broadcast):mpi_x.broadcast     -> every PE in row has sum
+//   Phase 6 (b2):            y = downcast(partial_f32) + b2
+//
+// State machine: phases that involve fabric (2a, 2b, 5a, 5b) are
+// callback-driven. main() kicks Phase 1 + Phase 2a; on_reduce_y
+// callback runs Phase 2b; on_bcast_y runs Phase 3 + Phase 4 + Phase 5a;
+// on_reduce_x runs Phase 5b; on_bcast_x runs Phase 6 + EXIT.
+
+param memcpy_params;
+param c2d_params;
+
+param HIDDEN:   i16;
+param INTER:    i16;
+param H_per_pe: i16;
+param I_per_pe: i16;
+param B:        i16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{ .dim_params = c2d_params.x });
+const mpi_y = @import_module("<collectives_2d/pe>", .{ .dim_params = c2d_params.y });
+
+const EXIT:           local_task_id = @get_local_task_id(15);
+const reduce_y_done:  local_task_id = @get_local_task_id(16);
+const bcast_y_done:   local_task_id = @get_local_task_id(17);
+const reduce_x_done:  local_task_id = @get_local_task_id(18);
+const bcast_x_done:   local_task_id = @get_local_task_id(19);
+
+// Static weights (staged once at session load).
+var W1: [@as(i32, H_per_pe) * @as(i32, I_per_pe)]f16 align(16);
+var W2: [@as(i32, I_per_pe) * @as(i32, H_per_pe)]f16 align(16);
+var b1: [I_per_pe]f16 align(16);
+var b2: [H_per_pe]f16 align(16);
+
+// Per-call activations.
+var x:  [@as(i32, B) * @as(i32, H_per_pe)]f16 align(16);
+var z1: [@as(i32, B) * @as(i32, I_per_pe)]f16 align(16);
+var z2: [@as(i32, B) * @as(i32, H_per_pe)]f16 align(16);
+
+// f32 partial buffers for the reduce_fadds primitives.
+var z1_partial_f32: [@as(i32, B) * @as(i32, I_per_pe)]f32 align(16);
+var z1_reduced_f32: [@as(i32, B) * @as(i32, I_per_pe)]f32 align(16);
+var z2_partial_f32: [@as(i32, B) * @as(i32, H_per_pe)]f32 align(16);
+var z2_reduced_f32: [@as(i32, B) * @as(i32, H_per_pe)]f32 align(16);
+
+var W1_ptr: [*]f16 = &W1;
+var W2_ptr: [*]f16 = &W2;
+var b1_ptr: [*]f16 = &b1;
+var b2_ptr: [*]f16 = &b2;
+var x_ptr:  [*]f16 = &x;
+var z2_ptr: [*]f16 = &z2;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+fn gemm1_local() void {
+  // partial_f32[b, j] = sum_k x[b, k] * W1[k, j]   (f16 inner, f32 result)
+  // W1 row-major [H_per_pe, I_per_pe]: W1[k, j] at k*I_per_pe + j.
+  for (@range(i16, B)) |b| {
+    var jj: i16 = 0;
+    while (jj < I_per_pe) : (jj += 1) {
+      z1[@as(i32, b) * @as(i32, I_per_pe) + @as(i32, jj)] = @as(f16, 0.0);
+    }
+    var z1_b_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &z1[@as(i32, b) * @as(i32, I_per_pe)],
+      .extent = I_per_pe,
+    });
+    var W1_row_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W1, .extent = I_per_pe });
+    for (@range(i16, H_per_pe)) |k| {
+      const xbk: f16 = x[@as(i32, b) * @as(i32, H_per_pe) + @as(i32, k)];
+      @fmach(z1_b_dsd, z1_b_dsd, W1_row_dsd, xbk);
+      W1_row_dsd = @increment_dsd_offset(W1_row_dsd, I_per_pe, f16);
+    }
+    // Upcast f16 → f32 partial for the reduce.
+    var kk: i16 = 0;
+    while (kk < I_per_pe) : (kk += 1) {
+      const off: i32 = @as(i32, b) * @as(i32, I_per_pe) + @as(i32, kk);
+      z1_partial_f32[off] = @as(f32, z1[off]);
+    }
+  }
+}
+
+fn gemm2_local() void {
+  // partial_f32[b, j] = sum_k z1[b, k] * W2[k, j]   (f16 inner, f32 result)
+  for (@range(i16, B)) |b| {
+    var jj: i16 = 0;
+    while (jj < H_per_pe) : (jj += 1) {
+      z2[@as(i32, b) * @as(i32, H_per_pe) + @as(i32, jj)] = @as(f16, 0.0);
+    }
+    var z2_b_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &z2[@as(i32, b) * @as(i32, H_per_pe)],
+      .extent = H_per_pe,
+    });
+    var W2_row_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W2, .extent = H_per_pe });
+    for (@range(i16, I_per_pe)) |k| {
+      const zbk: f16 = z1[@as(i32, b) * @as(i32, I_per_pe) + @as(i32, k)];
+      @fmach(z2_b_dsd, z2_b_dsd, W2_row_dsd, zbk);
+      W2_row_dsd = @increment_dsd_offset(W2_row_dsd, H_per_pe, f16);
+    }
+    var kk: i16 = 0;
+    while (kk < H_per_pe) : (kk += 1) {
+      const off: i32 = @as(i32, b) * @as(i32, H_per_pe) + @as(i32, kk);
+      z2_partial_f32[off] = @as(f32, z2[off]);
+    }
+  }
+}
+
+fn add_bias_and_relu_z1() void {
+  // After Phase 2b: every PE in col c has z1_reduced_f32 = the full
+  // column-reduced sum. Downcast f32 -> f16, add b1 broadcast across
+  // batch rows, ReLU.
+  //
+  // v1.65 Day 18 / #9: ReLU DSD-vectorized via @fmaxh; bias add per
+  // batch row via @faddh. The downcast stays scalar (no f32->f16
+  // DSD copy primitive in CSL 2.10).
+  // Cycle save: ~B * I_per_pe * 0.75 cyc per FFN block.
+  var i: i16 = 0;
+  while (i < B) : (i += 1) {
+    const row_off: i32 = @as(i32, i) * @as(i32, I_per_pe);
+    // Downcast f32 partial to f16 (scalar loop — no DSD primitive)
+    var j: i16 = 0;
+    while (j < I_per_pe) : (j += 1) {
+      z1[row_off + @as(i32, j)] = @as(f16, z1_reduced_f32[row_off + @as(i32, j)]);
+    }
+    // DSD add bias + ReLU
+    var z1_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &z1[row_off],
+      .extent = I_per_pe,
+    });
+    const b1_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &b1,
+      .extent = I_per_pe,
+    });
+    @faddh(z1_row_dsd, z1_row_dsd, b1_dsd);
+    @fmaxh(z1_row_dsd, z1_row_dsd, @as(f16, 0.0));
+  }
+}
+
+fn add_b2_finalize() void {
+  // After Phase 5b: every PE in row r has z2_reduced_f32 = the full
+  // row-reduced sum. Downcast, add b2.
+  var i: i16 = 0;
+  while (i < B) : (i += 1) {
+    var j: i16 = 0;
+    while (j < H_per_pe) : (j += 1) {
+      const off: i32 = @as(i32, i) * @as(i32, H_per_pe) + @as(i32, j);
+      z2[off] = @as(f16, z2_reduced_f32[off]) + b2[j];
+    }
+  }
+}
+
+// === State machine tasks ===
+
+task t_reduce_y_done() void {
+  // Phase 2a complete: root row (Py=0) holds full sum in z1_reduced_f32.
+  // Phase 2b: broadcast it down the column from root=0.
+  mpi_y.broadcast(0, @ptrcast([*]u32, &z1_reduced_f32),
+                   (B * I_per_pe) * 2,  // 2 u32 words per f32
+                   bcast_y_done);
+}
+
+task t_bcast_y_done() void {
+  // Phase 3: every PE in col c now has z1_reduced_f32 = full sum.
+  add_bias_and_relu_z1();
+  // Phase 4: local Gemm2.
+  gemm2_local();
+  // Phase 5a: reduce z2_partial_f32 across columns (within each row),
+  // root = column 0.
+  mpi_x.reduce_fadds(0, @ptrcast([*]f32, &z2_partial_f32),
+                         @ptrcast([*]f32, &z2_reduced_f32),
+                         B * H_per_pe, reduce_x_done);
+}
+
+task t_reduce_x_done() void {
+  // Phase 5b: broadcast z2_reduced_f32 across the row from root=0.
+  mpi_x.broadcast(0, @ptrcast([*]u32, &z2_reduced_f32),
+                   (B * H_per_pe) * 2,
+                   bcast_x_done);
+}
+
+task t_bcast_x_done() void {
+  // Phase 6: every PE in row r now has z2_reduced_f32 = full sum.
+  add_b2_finalize();
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+  @activate(EXIT);
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+  mpi_x.init();
+  mpi_y.init();
+
+  // Phase 1: local Gemm1.
+  gemm1_local();
+
+  // Phase 2a: reduce z1_partial_f32 across rows (within each column),
+  // root = row 0. Callback drives the rest of the pipeline.
+  mpi_y.reduce_fadds(0, @ptrcast([*]f32, &z1_partial_f32),
+                         @ptrcast([*]f32, &z1_reduced_f32),
+                         B * I_per_pe, reduce_y_done);
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(t_reduce_y_done, reduce_y_done);
+  @bind_local_task(t_bcast_y_done,  bcast_y_done);
+  @bind_local_task(t_reduce_x_done, reduce_x_done);
+  @bind_local_task(t_bcast_x_done,  bcast_x_done);
+
+  @export_symbol(W1_ptr, "W1");
+  @export_symbol(W2_ptr, "W2");
+  @export_symbol(b1_ptr, "b1");
+  @export_symbol(b2_ptr, "b2");
+  @export_symbol(x_ptr,  "x");
+  @export_symbol(z2_ptr, "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

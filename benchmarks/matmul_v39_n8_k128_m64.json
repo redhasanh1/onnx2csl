@@ -1,0 +1,14 @@
+{
+  "version": "v1.39",
+  "shape": "QK@V attention head",
+  "N": 8, "K": 128, "M": 64,
+  "cycles_max": 12718,
+  "cycles_mean": 12718.0,
+  "wall_us_at_850mhz": 14.96,
+  "max_abs_err_vs_numpy": 1.155e-07,
+  "max_rel_err_vs_numpy": 7.822e-05,
+  "_use": "BERT-base attention head: QK[N_q, N_k] @ V[N_k, d_v]. N_k=128 for seq_len=128, d_v=64 typical.",
+  "_per_pe_storage_kb": 33.0,
+  "_compute": "K * M = 8192 multiply-accumulates per PE per call. Measured 12718 cyc = 1.55 cyc/MAC. Better than the K=64 M=128 variant (2.51 cyc/MAC) because the C init loop is shorter (M=64 vs 128) — fixed overhead amortizes better when M is small.",
+  "_kernel": "onnx2csl/kernels/matmul.csl"
+}

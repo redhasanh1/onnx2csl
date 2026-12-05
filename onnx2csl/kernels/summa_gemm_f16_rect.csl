@@ -1,0 +1,163 @@
+// summa_gemm_f16_rect.csl — rectangular SUMMA Gemm. v1.62 Day 4 (Option A).
+//
+// Algorithm CHANGE from Day 1 (which only compiled-correctly at square):
+//
+// Day 1 used N_STEPS = min(P_row, P_col) with v1.60-style dual broadcast
+// (mpi_x for A, mpi_y for B). That's mathematically WRONG at P_row !=
+// P_col because A's K-shards (along X, P_col blocks) and B's K-shards
+// (along Y, P_row blocks) don't align unless P_row == P_col.
+//
+// Day 4 ships Option A: K shards along ONE axis only (the wider, by
+// convention X = P_col). B is held FULL-K per its N-slice — no Y-
+// broadcast needed. Only mpi_x for A.
+//
+// Data layout:
+//   A is [M, K]. PE (Px, Py) holds A_tile = A[Py*Mt:..., Px*Kt:...]
+//      where Mt = M/P_row, Kt = K/P_col.
+//   B is [K, N]. PE (Px, Py) holds B_local = B[:, Px*Nt:...] — FULL
+//      K dim replicated across Py rows, sharded N along X.
+//      Nt = N/P_col. Per-PE B size: K_full * Nt * 2 bytes (constant
+//      in P_row — doesn't shrink as we add height).
+//   C is [M, N]. PE (Px, Py) computes C_tile = C[Py*Mt:..., Px*Nt:...].
+//
+// Outer loop runs P_col steps. At step s:
+//   - mpi_x.broadcast(s, A): source PE (s, Py) for each Py.
+//     PE (Px, Py) receives Ap = A[Py*Mt:..., s*Kt:(s+1)*Kt].
+//   - B requires no broadcast. Local slice Bp = B_local[s*Kt:(s+1)*Kt, :Nt]
+//     (the s-th K-block of B's local N-slice).
+//   - Compute C_tile += Ap × Bp.
+//
+// After P_col steps:
+//   C(Px, Py) = sum_s A[Py*Mt:, s*Kt:] × B[s*Kt:, Px*Nt:]
+//             = A[Py*Mt:, :] × B[:, Px*Nt:]
+//             = C_full[Py*Mt:, Px*Nt:]                              ✓
+//
+// Px and Py both contribute to the output index — no compute replication.
+// The "replication" is in B's STORAGE (each Py row holds the same B
+// per-N-slice, K full). Per-PE B grows as K_full * Nt; tradeoff is
+// no Y-axis broadcast traffic.
+//
+// Constraints (enforced by emitter / layout):
+//   - M % P_row == 0
+//   - K % P_col == 0
+//   - N % P_col == 0   (B's N shards by P_col)
+//   - Mt*Kt, K_full*Nt, Mt*Nt must all be even (u32-paired f16 transfer)
+//
+// DistilBERT FFN-up M=3072 K=768 N=128 at P_row=12 P_col=64:
+//   Mt=256, Kt=12, Nt=2, K_full=768
+//   Per-PE: A+A_buf = 2*256*12*2 = 12 KB
+//           B_local = 768*2*2    = 3 KB
+//           C_tile  = 256*2*2    = 1 KB
+//           Total: ~16 KB / 47 KB  ✓
+
+param c2d_params;
+param memcpy_params;
+
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+param K_full: i16;   // = P_col * Kt; sized so B fits the full K dim
+
+const EXIT:            local_task_id = @get_local_task_id(12);
+const compute_task_id: local_task_id = @get_local_task_id(13);
+const x_task_id:       local_task_id = @get_local_task_id(14);
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+    .dim_params = c2d_params.x,
+    .queues = [2]u16{2, 4},
+    .dest_dsr_ids = [1]u16{1},
+    .src0_dsr_ids = [1]u16{1},
+    .src1_dsr_ids = [1]u16{1}
+});
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const P_col = @get_rectangle().width;
+const P_row = @get_rectangle().height;
+
+// Per-PE home tiles, f16 storage.
+var A_tile   = @zeros([Mt * Kt]f16);
+var B_local  = @zeros([K_full * Nt]f16);   // FULL K dim, only Nt cols
+var C_tile   = @zeros([Mt * Nt]f16);
+var A_buffer = @zeros([Mt * Kt]f16);
+
+var ptr_A: [*]f16 = &A_tile;
+var ptr_B: [*]f16 = &B_local;
+var ptr_C: [*]f16 = &C_tile;
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var px: u16;
+var step: u16 = 0;
+
+task x_done() void {
+  @activate(compute_task_id);
+}
+
+fn main() void {
+  @assert(step < P_col);
+
+  if (step == 0) {
+    timestamp.enable_tsc();
+    timestamp.get_timestamp(&tsc_start);
+    mpi_x.init();
+    px = mpi_x.pe_id;
+  }
+
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), (Mt * Kt) / 2, x_task_id);
+}
+
+task compute() void {
+  const Ap = if (px == step) &A_tile  else &A_buffer;
+
+  // Local Mt x Kt x Nt update: C += Ap * B_local[step*Kt:(step+1)*Kt, :Nt].
+  // A_tile is col-major Mt-rows × Kt-cols.
+  // B_local is row-major K_full-rows × Nt-cols: B[k][n] at k*Nt + n.
+  // The s-th K-block of B starts at offset step*Kt*Nt.
+  var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+  A_dsd = @set_dsd_base_addr(A_dsd, Ap);
+
+  const b_base: i16 = @as(i16, step) * Kt * Nt;
+  for (@range(i16, Kt)) |k| {
+    var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+
+    for (@range(i16, Nt)) |j| {
+      const b: f16 = B_local[b_base + k * Nt + j];
+      @fmach(C_dsd, C_dsd, A_dsd, b);
+      C_dsd = @increment_dsd_offset(C_dsd, Mt, f16);
+    }
+    A_dsd = @increment_dsd_offset(A_dsd, Mt, f16);
+  }
+
+  step += 1;
+
+  if (step != P_col) {
+    main();
+  } else {
+    timestamp.get_timestamp(&tsc_end);
+    timestamp.disable_tsc();
+    @activate(EXIT);
+  }
+}
+
+task f_exit() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(compute, compute_task_id);
+  @bind_local_task(x_done, x_task_id);
+
+  @export_symbol(ptr_A, "A");
+  @export_symbol(ptr_B, "B");
+  @export_symbol(ptr_C, "C");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

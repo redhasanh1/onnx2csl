@@ -1,0 +1,40 @@
+// Smoke layout — copy of onnx2csl/kernels/layout_template_batched_fp16.csl
+// for the standalone simfab harness.
+
+param N:        i16;
+param M_per_pe: i16;
+param K:        i16;
+param width:    i16;
+
+comptime {
+  @comptime_assert(N >= 1);
+  @comptime_assert(M_per_pe >= 1);
+  @comptime_assert(K >= 1);
+  @comptime_assert(width >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = width,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(width, 1);
+
+  for (@range(i16, width)) |x| {
+    @set_tile_code(x, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(x),
+      .N = N,
+      .M_per_pe = M_per_pe,
+      .K = K,
+    });
+  }
+
+  @export_name("W", [*]f16, true);
+  @export_name("b", [*]f16, true);
+  @export_name("X", [*]f16, true);
+  @export_name("Y", [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

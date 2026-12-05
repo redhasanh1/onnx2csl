@@ -1,0 +1,15 @@
+{
+  "op": "FusedMlp",
+  "kernel_kind": "fused_mlp_2d",
+  "activation": "gelu",
+  "in_dim": 768,
+  "inter_dim": 3072,
+  "out_dim": 768,
+  "B": 16,
+  "P_row": 32,
+  "P_col": 32,
+  "H_per_pe": 24,
+  "I_per_pe": 96,
+  "dtype": "fp16",
+  "name": "fused_mlp_/distilbert/transformer/layer.0/ffn/lin2/MatMul"
+}

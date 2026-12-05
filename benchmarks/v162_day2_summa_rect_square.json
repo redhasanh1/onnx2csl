@@ -1,0 +1,46 @@
+{
+  "version": "v1.62 Day 2",
+  "experiment": "rectangular-SUMMA kernel validated at SQUARE grids (regression vs v1.60)",
+  "_status": "PASS at 2x2 and 4x4. Param refactor (P -> P_row + P_col) preserves v1.60 algorithm correctness when P_row == P_col.",
+
+  "_question": "Does the new summa_gemm_f16_rect.csl kernel produce numerically correct output when driven at square grids, matching the v1.60 reference?",
+  "_answer": "YES. Both 2x2 and 4x4 PASS the same max_rel_err < 5% bar v1.60 uses. Numerically the kernels are equivalent at square configs.",
+
+  "_what_this_doesnt_prove": [
+    "Correctness at NON-SQUARE grids (P_row != P_col). The current kernel's N_STEPS = min(P_row, P_col) algorithm SUMS only min(P_row, P_col) K-blocks, but A's K-shard convention has P_col blocks and B's K-shard has P_row blocks. At rectangular configs the output is mathematically WRONG (only a partial sum).",
+    "This is intentional Day 2 scope: prove the refactor works at square, defer the algorithm redesign to Day 3.",
+    "The smoke harness has --allow-square-only that refuses non-square runs so a sweep can't accidentally claim correctness at a config where the algorithm is broken."
+  ],
+
+  "_day3_algorithm_redesign_options": [
+    "Option A: K shards along ONE axis only (pick wider). N_STEPS = that axis dim. Other axis just REPLICATES the K-blocks. Simple, but per-PE storage doesn't shrink in the replicated direction.",
+    "Option B: Independent Kt_A and Kt_B params (Kt_A = K/P_col for A, Kt_B = K/P_row for B). Outer loop runs LCM(P_row, P_col) sub-steps with finer K-chunks. Most rigorous, more complex.",
+    "Option C: Constrain to P_row | P_col or P_col | P_row (one divides the other). Then K-shards align via integer ratios. Restrictive but tractable.",
+    "Decision deferred to Day 3 prototyping."
+  ],
+
+  "sweep_square_only": [
+    {"P_row": 2, "P_col": 2, "Mt": 8, "Kt": 8, "Nt": 8,
+     "M": 16, "K": 16, "N": 16,
+     "cycles_max": 4827, "cycles_min": 4820, "cycles_mean": 4822.75,
+     "silicon_us": 5.68,
+     "max_abs_err": 7.24e-3, "max_rel_err": 1.63e-3, "correct": true,
+     "storage_per_pe_kb": 0.625},
+    {"P_row": 4, "P_col": 4, "Mt": 8, "Kt": 8, "Nt": 8,
+     "M": 32, "K": 32, "N": 32,
+     "cycles_max": 9616, "cycles_min": 9574, "cycles_mean": 9602.375,
+     "silicon_us": 11.31,
+     "max_abs_err": 1.83e-2, "max_rel_err": 2.37e-3, "correct": true,
+     "storage_per_pe_kb": 0.625}
+  ],
+
+  "_cycle_scaling_observation": [
+    "2x2 (4 PEs, P=2 steps, Mt*Kt*Nt = 512 fmach/PE): 4827 cyc",
+    "4x4 (16 PEs, P=4 steps, Mt*Kt*Nt = 512 fmach/PE): 9616 cyc",
+    "Ratio: 9616/4827 = 1.99x for 2x P_steps -> linear in P_steps (outer-loop count), constant per-step compute. As expected."
+  ],
+
+  "_repro": "WSL: bash /mnt/c/.../experiments/summa_rect_smoke/run_sweep_in_wsl.sh. Expected: both 2x2.json and 4x4.json correctness_pass=true.",
+
+  "_next": "Day 3: prototype non-square algorithm. The minimum viable Day 3 commit picks one of the three options above + validates correctness at 2x4 grid vs numpy."
+}

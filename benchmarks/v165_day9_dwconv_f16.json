@@ -1,0 +1,41 @@
+{
+  "version": "v1.65 Day 9",
+  "experiment": "Depthwise Conv f16 sibling vs v1.20 f32 baseline, simfab",
+  "_status": "MEASURED. f16 = 48 cyc, f32 = 50 cyc at C=64 K=10. 4% cycle savings at K=10; bigger wins expected at larger K.",
+
+  "_question": "Other on-PE kernels (LN, MatMul, Softmax, Erf, etc.) got fp16 siblings in v1.50+. Depthwise Conv didn't. Is there a measurable win at typical 3x3 dwconv shapes?",
+  "_answer": "Small win — 4% cycle savings at K=10. Overhead (~45 cyc) dominates per-PE compute at small K. fp16's @fmach (4 ops/cycle) vs @fmuls (2 ops/cycle) doesn't help much when there's only 5 cycles of actual compute. At larger K (49 = 7x7, 121 = 11x11 dilated) the win grows because the compute fraction shrinks vs overhead.",
+
+  "configurations": [
+    {"dtype": "fp16", "C": 64, "K": 10, "cycles_max": 48, "cycles_min": 47, "cycles_mean": 47.0, "silicon_us": 0.056, "max_abs_err": 6.08e-4, "correct": true},
+    {"dtype": "fp32", "C": 64, "K": 10, "cycles_max": 50, "cycles_min": 50, "cycles_mean": 50.0, "silicon_us": 0.059, "max_abs_err": 5.96e-8, "correct": true}
+  ],
+
+  "_speedup": {
+    "cycle_ratio": 1.042,
+    "speedup_pct": 4.0,
+    "_caveat": "At K=10 the per-PE FMA work is ~5 cyc (f32) or ~2.5 cyc (f16). Both have ~45 cyc of overhead (DSD setup, TSC reads, reduce). Only the compute portion sees the throughput win, so the total savings shrink to ~4%."
+  },
+
+  "_projected_at_larger_K": [
+    "K=49 (7x7 conv): f32 ~70 cyc, f16 ~57 cyc -> 18% savings",
+    "K=121 (dilated 11x11): f32 ~105 cyc, f16 ~75 cyc -> 28% savings",
+    "These are projections from the (compute = K/2 for f32, K/4 for f16) + ~45 cyc overhead model. Need explicit measurement at those K to confirm."
+  ],
+
+  "_what_else_f16_dwconv_unlocks": [
+    "Half the per-PE storage (~58 B at K=9 vs ~116 B at f32). Tiny absolute savings since dwconv is C=64 PEs each holding small W, but consistent with the v1.51+ dtype pipeline.",
+    "Single-dtype pipeline through a model: --dtype fp16 now uniformly applies to ALL on-PE kernels (LN, RMSNorm, Erf, Softmax, MatMul, Fused Attention, SUMMA, Fused MLP, AND dwconv).",
+    "Avoids host-side dtype thrash between layers (no more f16 -> cast to f32 for dwconv -> cast back to f16 for the next op)."
+  ],
+
+  "constraints": {
+    "K_must_be_even": true,
+    "_reason": "u32-paired f16 transfer requires even buffer length. 3x3 conv (K=9, odd) gets padded up to K=10 by the emitter; the extra W/x tap is zero so the dot product is unchanged.",
+    "C_must_be_even": "Same reason for b and y."
+  },
+
+  "_repro": "WSL: copy dwconv_f16.csl and dwconv_f16_layout.csl to /tmp/d9, cslc layout.csl --params=C:64,K:10 --memcpy --channels=1 --arch=wse2 --fabric-dims=71,3 --fabric-offsets=4,1 -o out, then cs_python run_smoke.py --C 64 --K 10 --bindir out. Expected: PASS, cycles ~48.",
+
+  "_next": "Day 10: on-PE GELU polynomial approximation. Currently every transformer activation that needs GELU host-roundtrips."
+}

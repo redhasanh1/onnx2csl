@@ -1,0 +1,99 @@
+{
+  "version": "v1.65 Day 14-15",
+  "experiment": "Investigation: can we migrate f16 kernels to cb16 (Cerebras 16-bit float) for wider mantissa?",
+  "_status": "NEGATIVE RESULT (reconfirmed 2026-05-11). cb16 in CSL 2.10 / SDK 202604 is comptime-only — it has no runtime variables, no host RPC support, and arithmetic intrinsics like @fmach reject cb16 operands. Migration is not feasible at this SDK version. RE-PROBE on 2026-05-11 (after K2.6 suggested SDK 2.10.0 exposed cb16 via SdkLayout.compile(f16_type=FP16TYPE.CB16)) confirmed the flag exists in the Python API and is plumbed through cslc as --fp16-format=cb16 — BUT setting it makes cslc reject every f16 var as 'must be comptime-known'. The flag exposes the same underlying restriction as the type-level probes, just retroactively applied to all f16 declarations. Verdict unchanged: not usable.",
+
+  "_reprobe_2026_05_11": {
+    "trigger": "K2.6 claim that SDK 2.10.0 added f16_type option to SdkLayout.compile",
+    "verified_real": [
+      "SdkLayout class exists in cerebras.sdk.runtime.sdkruntimepybind",
+      "SdkLayout.compile signature is compile(self, out_prefix, libs=[], cslc_prefix='', save_port_map=False, f16_type=FP16TYPE.F16)",
+      "FP16TYPE enum has F16=0, BF16=1, CB16=2",
+      "Setting f16_type=FP16TYPE.CB16 plumbs through to cslc as --fp16-format=cb16",
+      "F16 mode compiles + runs correctly: input 0x4248 (3.14159 in IEEE f16) -> x_bits 0x4248 -> y_bits 0x4648 (= 2 * x in IEEE f16)"
+    ],
+    "verified_blocked": [
+      "CB16 mode (f16_type=FP16TYPE.CB16) fails at the cslc step with 'error: variable of type f16 must be comptime-known' on a plain 'export var x: f16;' declaration",
+      "The error fires on the simplest possible f16 var, with no arithmetic, no array dim, no DSDs — exactly the same comptime-only restriction Day 14 found for explicitly-typed cb16 vars, now applied to every f16 declaration when --fp16-format=cb16 is set"
+    ],
+    "verdict": "The compile-option exists but is functionally equivalent to forcing every f16 var into comptime-only mode. Same underlying restriction as Day 14 cb16-typed probe. No new capability unlocked.",
+    "files": [
+      "experiments/cb16_probe/probe_sdklayout.sh — first attempt (wrong import)",
+      "experiments/cb16_probe/probe_sdklayout2.sh — verifies SdkLayout.compile signature has f16_type kwarg",
+      "experiments/cb16_probe/probe_fp16type.sh — enumerates FP16TYPE.{F16, BF16, CB16}",
+      "experiments/cb16_probe/probe_cslc_help.sh — confirms cslc CLI has no exposed cb16 flag (only reachable via SdkLayout Python API)",
+      "experiments/cb16_probe/sdklayout_cb16/probe.py + gv.csl + run_wsl.sh — minimal compile-and-run of an f16 multiply under both F16 and CB16 modes; F16 works, CB16 fails"
+    ]
+  },
+
+  "_question": "The CSL syntax-highlight files in the SDK list `cb16` and `bf16` as primitive types alongside `f16`/`f32`. v1.50 LayerNorm f16 has a documented precision caveat (E[x^2] - mean^2 instability over D=768 reductions). Would migrating to cb16 give us wider mantissa for these reductions without doubling memory?",
+
+  "_answer": "No, not in CSL 2.10. cb16 IS a recognized type keyword, but:",
+  "_findings": [
+    "(1) Variables of cb16 type — scalar OR array — emit `error: must be comptime-known`. Runtime storage is forbidden.",
+    "(2) [*]cb16 export symbols emit `error: cannot export name with type '[*]cb16' ... not compatible with the supported RPC protocol`. Host can't memcpy cb16 buffers in/out.",
+    "(3) @fmach with a cb16 scalar broadcast operand emits `error: operand types do not match expectations ... expected: ... f16`. The fmach intrinsic is hard-typed to f16 scalars; no overload for cb16.",
+    "(4) Even comptime cb16 constants exist and can be declared (probe 4 confirmed), but they're useful only inside cast expressions or as polynomial coefficient literals — they cannot feed into runtime arithmetic intrinsics."
+  ],
+
+  "_what_cb16_actually_is_in_csl_2_10": [
+    "A type-tag for comptime-known compact floating values.",
+    "Recognized in the language grammar (syntax highlighters list it).",
+    "Compiler accepts cb16 in @as() casts and const declarations.",
+    "Has no runtime memory backing, no DSDs, no fmac/fadd intrinsics."
+  ],
+
+  "_what_we_actually_have_for_wider_precision": [
+    "The mixed-precision pattern shipped in v1.52+ (erf_f16, softmax_f16, gelu_f16): f16 storage at the host boundary, cast f16 -> f32 internally, polynomial body in f32, cast f32 -> f16 on output. Tracked in the per-kernel headers. This is the correct pattern when f16 mantissa is the precision-limiter.",
+    "For LayerNorm specifically (where E[x^2] - mean^2 is the instability source): would need a layernorm_f16mp.csl variant (planned in v1.50 plan, never shipped because pure f16 stays within the 0.1 argmax-stable bar in practice). Could ship if a model exhibits the failure mode."
+  ],
+
+  "_probes_run": [
+    {
+      "probe": "1_runtime_array",
+      "file": "experiments/cb16_probe/probe_cb16.csl",
+      "test": "var x: [16] cb16 align(16); [*]cb16 export",
+      "error": "cannot export name with type '[*]cb16' ... not compatible with the supported RPC protocol",
+      "lesson": "Host-side memcpy can't transfer cb16 buffers."
+    },
+    {
+      "probe": "2_runtime_var",
+      "file": "experiments/cb16_probe/probe2_arith.csl",
+      "test": "var scratch_cb: [D] cb16 align(16); attempt internal compute",
+      "error": "variable of type '[16]cb16' must be comptime-known",
+      "lesson": "Runtime cb16 arrays are forbidden even without host I/O."
+    },
+    {
+      "probe": "3_scalar_accumulator",
+      "file": "experiments/cb16_probe/probe3_scalar.csl",
+      "test": "var acc_cb: cb16 = @as(cb16, 0.0); @faddh(&acc_cb, ...) for f16 DSD reduction",
+      "error": "variable of type 'cb16' must be comptime-known",
+      "lesson": "Even SCALAR runtime cb16 is forbidden. No accumulator path."
+    },
+    {
+      "probe": "4_comptime_const_in_fmach",
+      "file": "experiments/cb16_probe/probe4_const.csl",
+      "test": "const c_cb: cb16 = @as(cb16, 1.5); @fmach(y_dsd, y_dsd, x_dsd, c_cb)",
+      "error": "operand types do not match expectations ... got: cb16 ... expected: f16",
+      "lesson": "Comptime cb16 const compiles, but @fmach rejects it as scalar operand. No fmach overload."
+    }
+  ],
+
+  "_what_would_need_to_change_for_cb16_migration": [
+    "(a) The CSL compiler lifts the comptime restriction on cb16 vars — let `var x: [D] cb16 align(16)` allocate runtime storage.",
+    "(b) Add cb16 to the RPC protocol so [*]cb16 can be exported and memcpy_h2d/d2h can transfer cb16 buffers.",
+    "(c) Add cb16-typed arithmetic intrinsics — either an overload of @fmach for cb16 args, or a sibling @fmacc / @fmacb.",
+    "Any one of these alone isn't enough; all three need to land together for a kernel to be migrated.",
+    "Most likely a future SDK release (post-2026-04) will enable some subset. Until then, the f16 / mixed-precision pattern is the only path."
+  ],
+
+  "_action_taken": "None. No kernel migration. The 4 probe files are kept in experiments/cb16_probe/ as a repro for the negative result.",
+
+  "_repro": "WSL: bash experiments/cb16_probe/compile_wsl.sh (probe 1); compile2_wsl.sh; compile3_wsl.sh; compile4_wsl.sh. Each fails with the error documented above.",
+
+  "_next": [
+    "Drop the cb16 migration item from the 2-week plan.",
+    "If a future SDK release adds runtime cb16 (Cerebras has hinted at it in conference talks), re-run the probes and proceed with a layernorm_cb16.csl variant first (highest-value target — variance reduction over D=768).",
+    "Pivot remaining sprint time to either: README + status update (the v1.65 sprint shipped 10 kernels + wiring), or multi-PE row-shard Gather for DistilBERT-scale vocab (the v1.65 Day 12-13 deferred item), or a real-model end-to-end smoke test using all the new on-PE paths."
+  ]
+}

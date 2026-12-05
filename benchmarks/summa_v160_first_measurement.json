@@ -1,0 +1,60 @@
+{
+  "version": "v1.60 SUMMA Day 3",
+  "kernel": "summa_gemm_f16",
+  "shape": {
+    "P": 4,
+    "Mt": 64,
+    "Kt": 64,
+    "Nt": 64,
+    "M": 256,
+    "K": 256,
+    "N": 256
+  },
+  "dtype": "fp16",
+  "compile_target": "wse2 simfab, fabric-dims=11,6 fabric-offsets=4,1",
+  "_status": "PASS — first SUMMA numbers on simfab",
+
+  "cycles_max":  1036582,
+  "cycles_min":  1036511,
+  "cycles_mean": 1036552.94,
+  "_pe_count": 16,
+
+  "max_abs_err": 0.524,
+  "max_rel_err": 0.0081,
+  "correctness_pass": true,
+  "_correctness_threshold_rel_err": 0.05,
+  "_correctness_note": "f16 K=256 accumulation. max_rel_err well under the 5% argmax-stability bar. Absolute error scales with matrix magnitudes (uniform [0,1] inputs accumulate to mean ~64 over K=256, so 0.524 abs err on values around 64 mean is well within f16 precision noise).",
+
+  "_silicon_projection_us": 1219.51,
+  "_storage_per_pe_kb": 40.0,
+  "_storage_budget_kb": 48,
+
+  "_per_mac_throughput": "256*256*256 = 16.7M MACs / 16 PEs = 1.05M MACs per PE. Measured 1.04M cyc/PE = ~1 cyc/MAC. f16 hardware floor is 0.25 cyc/MAC (4 fmach/cycle), so we're at ~25% of peak with the rest going to broadcast collectives + DSD setup. Day 4 may amortize broadcast cost across more steps via larger grid.",
+
+  "_pe_spread_diagnostic": "max - min = 71 cycles out of 1.04M (0.007%). Very tight spread, indicating no straggler PE — the 4 broadcast rounds + local gemm are well-balanced across the grid. Good sign that collectives_2d is working correctly.",
+
+  "_compared_to": {
+    "matmul_f16_v1_49": {
+      "shape": "K=64 M=128 (fixed-weight matmul)",
+      "cycles_max": 6772,
+      "_macs_per_pe": 4096,
+      "_cyc_per_mac": 1.65,
+      "_note": "v1.49 matmul_f16 hit 1.65 cyc/MAC at small shape — SUMMA at 1.0 cyc/MAC at 16x problem size is BETTER throughput per PE. The SUMMA wins are (a) per-PE cyc/MAC parity with the static-weight kernel, (b) dramatically larger problem fits."
+    },
+    "row_sharded_f32": {
+      "_note": "Direct row-shard equivalent for 256x256x256: each PE owns 256/width rows of A and full K=256 of weights. At width=4 (4 PEs row-sharded), each PE = 64*256*4 = 64 KB f32 = OVERFLOWS 48 KB SRAM. SUMMA needs 4x the PE count (16 vs 4) but each PE owns only 16 KB — FITS. So this is a problem the row-shard kernel can't even attempt at f32.",
+      "_compute_total_macs": 16777216,
+      "_summa_pe_count": 16,
+      "_summa_macs_per_pe": 1048576
+    }
+  },
+
+  "_repro": "wsl -d Ubuntu -- bash -c 'cd /tmp/summa_smoke_f16_stage && cs_python run_smoke.py --P 4 --Mt 64 --Kt 64 --Nt 64 --bindir out --out-json metrics.json' (after staging from experiments/summa_smoke_f16/ and cslc layout.csl --params=P:4,Mt:64,Kt:64,Nt:64 --memcpy --channels=1 --arch=wse2 --fabric-dims=11,6 --fabric-offsets=4,1 -o out)",
+
+  "_next": "Day 4: scale to P=8 Mt=Kt=Nt=64 (512x512x512, same per-PE 40 KB but 64 PEs / 4x more parallelism). Measure cycles, compare to extrapolated row-shard. If P=8 still hits ~1 cyc/MAC per PE (4M MACs/PE -> ~4M cyc), wall-clock would be ~4.7 ms — still small for a 512^3 gemm.",
+
+  "_caveats": [
+    "f16 accumulator across K=256 is the precision risk; v1.61 mixed-precision (f16 storage + f32 C accumulator) is the fallback if larger K shows argmax breakage.",
+    "Per-PE cycles include the entire P-step compute loop — broadcast latency dominates at small Mt/Nt, compute dominates at large. Day 4 should add per-step tsc checkpoints to expose the breakdown."
+  ]
+}

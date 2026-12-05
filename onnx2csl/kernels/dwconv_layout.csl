@@ -1,0 +1,36 @@
+// dwconv_layout.csl — 1xC PE strip, one PE per output channel.
+// Each PE runs dwconv.csl with its own filter [K=kh*kw] and bias scalar.
+
+param C: i16;  // number of channels (= number of PEs)
+param K: i16;  // kh * kw — filter length per PE
+
+comptime {
+  @comptime_assert(C >= 1);
+  @comptime_assert(K >= 1);
+}
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width  = C,
+    .height = 1,
+});
+
+layout {
+  @set_rectangle(C, 1);
+
+  for (@range(i16, C)) |c| {
+    @set_tile_code(c, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(c),
+      .K = K,
+    });
+  }
+
+  // Host memcpy targets. Each PE has its own filter, bias, patch, and
+  // output scalar.
+  @export_name("W", [*]f32, true);  // [C, K]
+  @export_name("b", [*]f32, true);  // [C]
+  @export_name("x", [*]f32, true);  // [C, K]  per-call patch slices
+  @export_name("y", [*]f32, true);  // [C]     per-call outputs
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

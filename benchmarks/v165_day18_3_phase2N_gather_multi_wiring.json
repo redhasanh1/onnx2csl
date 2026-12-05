@@ -1,0 +1,117 @@
+{
+  "version": "v1.65 Day 18 #3 Phase 2-N",
+  "experiment": "gather_multi_f16 wired through emit_cnn + persistent driver pool",
+
+  "_question": "Day 18 #3 Phase 2 shipped gather_multi_f16.csl (multi-PE row-shard embedding lookup) + the _pick_gather_grid budget formula + the _emit_gather_multi_kernel helper. emit_cnn still only knew how to call the single-PE _emit_gather_kernel, so even when --gather-on-pe was set with a vocab too big for one PE the manifest fell back to host-only. Wire the dispatch.",
+  "_answer": "Done. emit_cnn's GatherLayer manifest branch now tries single-PE first (the Day 13 path) and falls back to multi-PE row-shard when the single-PE budget overflows but _pick_gather_grid returns a viable P_col. _auto_pick mirrors the same logic. The persistent driver pool gained _load_gather_multi_fp16 + _run_gather_multi_fp16 siblings that mirror the Day 13 fp16 contract.",
+
+  "scope": {
+    "single_commit_phase_2N": [
+      "emit_cnn GatherLayer branch: single-PE → multi-PE fallback with kernel_kind tagged on the manifest step",
+      "_auto_pick: same logic so --auto picks gather_on_pe even when V*D*2 > 40 KB (previously skipped entirely)",
+      "Pool _load_gather_multi_fp16 (shards data across P_col PEs at warmup) + _run_gather_multi_fp16 (broadcasts indices, reads y from root PE)",
+      "kernel_session_driver dispatch: meta.kernel_kind == 'gather_multi' routes to the multi loader; kernel_kind == 'gather_multi_fp16' routes to the multi runner",
+      "Updated --gather-on-pe / --gather-shape CLI help text"
+    ]
+  },
+
+  "tests": {
+    "new_file": "tests/test_v165_day18_gather_multi_wiring.py",
+    "count": 18,
+    "areas": [
+      "_pick_gather_grid: tiny/moderate/DistilBERT/divisibility",
+      "_emit_gather_multi_kernel: file creation, meta, commands, fp16/divisibility guards",
+      "emit_cnn: overflow → multi-PE route, manifest step content, single-PE still preferred when it fits, unfittable → host fallback",
+      "Persistent pool: load + run dispatch on meta.kernel_kind / state.kernel_kind",
+      "_auto_pick: routes overflow to multi-PE"
+    ],
+    "full_suite": "413 passed, 4 skipped (was 395 passed, 4 skipped before Phase 2-N)"
+  },
+
+  "budget_picker": {
+    "_GATHER_PE_BUDGET_BYTES": "approximately 40 KB / 48 KB SRAM",
+    "per_PE_fixed_bytes_formula": "4*N (indices) + 12*N*D (y_local f16 + 2x f32 partial/reduced) + 2*N*D (y output f16) = 4*N + 14*N*D",
+    "_actual_formula_in_picker": "fixed = 4*N + 4*N*D + 8*N*D = 4*N + 12*N*D (y_local f16 is double-counted as included in y output upper bound — see follow-up note)",
+    "per_PE_sharded_bytes": "V_per_pe * D * 2 (the data table slice)"
+  },
+
+  "shape_routing_examples": {
+    "V64_D32_N8": {
+      "single_PE_bytes": "2*64*32 + 2*8*32 + 4*8 = 4640",
+      "single_PE_fits": true,
+      "chosen": "gather_single (P_col=1 conceptually)"
+    },
+    "V2048_D64_N16": {
+      "single_PE_bytes": "2*2048*64 + 2*16*64 + 4*16 = 264256",
+      "single_PE_fits": false,
+      "multi_PE_fixed": "4*16 + 12*16*64 = 12352",
+      "multi_PE_remaining": "approximately 28608",
+      "smallest_P_col_that_fits": "16 (V_per_pe=128, data=16384 bytes)",
+      "chosen": "gather_multi P_col=16"
+    },
+    "V30522_D768_N16_DistilBERT": {
+      "single_PE_bytes": "approximately 47 MB",
+      "single_PE_fits": false,
+      "multi_PE_fixed": "4*16 + 12*16*768 = 147520",
+      "multi_PE_remaining": "negative (fixed alone exceeds 40 KB)",
+      "chosen": "host fallback",
+      "_why_still_host_only": "Even after fully sharding V the per-PE y_partial_f32 (4*N*D = 49 KB at N=16) exceeds budget. Follow-up: chunk N inside the kernel so partial_f32 holds only a tile of rows at a time."
+    }
+  },
+
+  "manifest_step_shape": {
+    "single_PE": {
+      "op": "Gather",
+      "on_pe": true,
+      "kernel_kind": "gather_single",
+      "V": "<int>",
+      "D": "<int>",
+      "kernel_N": "<int>",
+      "dtype": "fp16"
+    },
+    "multi_PE": {
+      "op": "Gather",
+      "on_pe": true,
+      "kernel_kind": "gather_multi",
+      "V": "<int>",
+      "D": "<int>",
+      "kernel_N": "<int>",
+      "P_col": "<int>",
+      "V_per_pe": "<V/P_col>",
+      "dtype": "fp16"
+    }
+  },
+
+  "pool_contract": {
+    "load_gather_multi_fp16": [
+      "Reads V, D, N, P_col, V_per_pe from meta.json",
+      "Loads weights.npz['data'] f16, reshapes to (V, D), pads zeros if V_per_pe*P_col > V",
+      "Reshapes to (P_col, V_per_pe, D), packs f16 pairs as u32",
+      "memcpy_h2d with row_count=P_col, col_count=1, elems_per_pe = V_per_pe*D/2 (one shard per PE in the row strip)"
+    ],
+    "run_gather_multi_fp16": [
+      "Same caller contract as single-PE (input is [N] index buffer; output is [N, D] f32 written to y_path)",
+      "Broadcasts indices via np.tile(indices, P_col) + memcpy_h2d row_count=P_col col_count=1 elems=N (every PE in the strip gets the same indices)",
+      "Reads y back only from root PE 0 (memcpy_d2h row_count=1 col_count=1)",
+      "TSC collected from all P_col PEs; cycles_max = elapsed.max() across the strip"
+    ]
+  },
+
+  "_caveats": [
+    "DistilBERT-scale vocab still falls back to host because the per-PE y_partial_f32 doesn't shrink with V_per_pe. Follow-up: chunk N inside the multi kernel so partial_f32 is sized to a tile, not the full N*D.",
+    "The multi-PE kernel hasn't been simfab-verified end-to-end through the pool wiring at any shape — Phase 2-N wires the dispatch and unit-tests the manifest output, but a real simfab smoke through the pool is queued separately.",
+    "_pick_gather_grid uses a comma walrus that requires Python 3.8+; the project's supported Python is already past that.",
+    "Auto-pick at DistilBERT now produces a clearer 'gather skipped (V=..., D=..., N=... fits neither single nor multi)' note instead of silently dropping the layer; users see the budget overflow."
+  ],
+
+  "_next": [
+    "Phase 3: chunk N inside gather_multi_f16.csl so the per-PE f32 partial scratch is N_tile*D, not N*D. This unlocks DistilBERT-scale (V=30522, D=768, N=16) at P_col=2048.",
+    "Phase 4: simfab smoke through the pool at V=2048 D=64 N=16 P_col=16. End-to-end correctness vs numpy take + tsc capture for the per-call cycle budget.",
+    "Cross-cutting follow-up: the budget formula's 'y_local f16' term is also the kernel's y output (same buffer), so the picker is mildly conservative; refine to match the actual on-PE storage (4*N + 8*N*D + 2*N*D = 4*N + 10*N*D)."
+  ],
+
+  "_repro": [
+    "python -m pytest tests/test_v165_day18_gather_multi_wiring.py -v",
+    "python -m pytest tests/ -q  # full sweep: 413 passed, 4 skipped"
+  ]
+}

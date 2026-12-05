@@ -1,0 +1,93 @@
+// rmsnorm_f16.csl — on-PE RMSNorm, FP16 variant. v1.50.
+//
+// Direct port of rmsnorm.csl. All bulk arithmetic in f16:
+//   @fmacs/@fmuls/@fadds  →  @fmach/@fmulh/@faddh
+//   var ... [D]f32        →  var ... [D]f16
+//
+// RMSNorm vs LayerNorm: no mean subtraction, no beta. Only one
+// reduction (sum of squares, no mean cancellation), so this is the
+// cleaner f16 win — no E[x^2] - mean^2 instability to worry about.
+//
+// Math:
+//   rms_sq  = sum(x^2) / D
+//   denom   = invsqrt(rms_sq + eps)
+//   y[i]    = x[i] * gamma[i] * denom
+//           = x[i] * scaled_gamma[i]
+//
+// As in layernorm_f16.csl, the scalar invsqrt runs in f32 and the
+// result casts back to f16. Eps is passed as a u32 f32 bit pattern
+// (matches the f32 kernel's host plumbing) and cast to f16 inside.
+//
+// Storage per PE at D=768:  5 * 768 * 2 = 7.5 KB / 48 KB SRAM
+//   (was 15 KB in f32; 6× headroom for larger D.)
+
+param memcpy_params;
+
+param D: i16;        // d_model (per-token feature size)
+param eps_bits: u32; // f32 epsilon as a u32 bit pattern (matches f32 kernel)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const timestamp = @import_module("<time>");
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+var x:            [D]f16 align(16);
+var gamma:        [D]f16 align(16);
+var y:            [D]f16 align(16);
+var scratch:      [D]f16 align(16);
+var scaled_gamma: [D]f16 align(16);
+
+var x_ptr:     [*]f16 = &x;
+var gamma_ptr: [*]f16 = &gamma;
+var y_ptr:     [*]f16 = &y;
+
+const inv_D: f16 = @as(f16, 1.0 / @as(f32, D));
+const eps_f32: f32 = @bitcast(f32, eps_bits);
+const eps:     f16 = @as(f16, eps_f32);
+
+const x_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &x,            .extent = D });
+const y_dsd            = @get_dsd(mem1d_dsd, .{ .base_address = &y,            .extent = D });
+const gamma_dsd        = @get_dsd(mem1d_dsd, .{ .base_address = &gamma,        .extent = D });
+const scratch_dsd      = @get_dsd(mem1d_dsd, .{ .base_address = &scratch,      .extent = D });
+const scaled_gamma_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scaled_gamma, .extent = D });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Step 1: scratch = x * x  (elementwise)
+  @fmulh(scratch_dsd, x_dsd, x_dsd);
+
+  // Step 2: sum(x^2) reduction
+  var sum_xx: f16 = @as(f16, 0.0);
+  @faddh(&sum_xx, sum_xx, scratch_dsd);
+  const e_xx: f16 = sum_xx * inv_D;
+
+  // Step 3: denom = invsqrt(e_xx + eps), computed in f32 then cast back.
+  const e_xx_plus_eps_f32: f32 = @as(f32, e_xx + eps);
+  const denom: f16 = @as(f16, math.invsqrt_f32(e_xx_plus_eps_f32));
+
+  // Step 4: scaled_gamma = gamma * denom
+  @fmulh(scaled_gamma_dsd, gamma_dsd, denom);
+
+  // Step 5: y = x * scaled_gamma
+  @fmulh(y_dsd, x_dsd, scaled_gamma_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr,     "x");
+  @export_symbol(gamma_ptr, "gamma");
+  @export_symbol(y_ptr,     "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

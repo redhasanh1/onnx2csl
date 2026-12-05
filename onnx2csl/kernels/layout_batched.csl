@@ -1,0 +1,58 @@
+// layout_batched.csl — wafer-parallel batched inference layout. v1.70 Day 1.
+//
+// Tiles a `width` x `batch_size` rectangle: each ROW is one independent
+// "slice" running its own model on its own input. B slices x P PEs each
+// = B*P PEs total, all in one launch.
+//
+// Why no collectives_2d
+//   The SDK's <collectives_2d> library operates over the ENTIRE rectangle
+//   row-by-row or col-by-col — it can't be sub-rectangled. For wafer-
+//   parallel batching we want B independent regions, NOT a global
+//   broadcast. So we skip the library entirely and let each slice do
+//   its own per-PE routing via @set_color_config (mirroring the
+//   histogram-torus reference's pattern of per-PE route alternation).
+//
+// Color budget (Day 1 skeleton)
+//   We don't need any inter-PE colors at this stage — each PE just
+//   touches host-facing buffers via memcpy. Day 2 adds intra-slice
+//   compute and may introduce 1-2 colors per slice.
+//
+// Day 1 acceptance
+//   - cslc compiles cleanly at width=2, batch_size=2 (4 PEs)
+//   - Each PE produces an output tagged with its slice_id (= Py)
+//   - One launch fills B host-visible output buffers in parallel
+//
+// Day 2 will replace the trivial body with a 1-Gemm + ReLU forward
+// pass per slice; Day 3 measures cycle parity vs single-instance.
+
+param batch_size: u16;   // number of independent slices (= rectangle height)
+param width:      u16;   // PEs per slice (= rectangle width)
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = width,
+  .height = batch_size,
+});
+
+layout {
+  @set_rectangle(width, batch_size);
+
+  var Px: u16 = 0;
+  while (Px < width) : (Px += 1) {
+    var Py: u16 = 0;
+    while (Py < batch_size) : (Py += 1) {
+      const memcpy_params = memcpy.get_params(Px);
+      @set_tile_code(Px, Py, "pe_program.csl", .{
+        .memcpy_params = memcpy_params,
+        .width = width,
+        .slice_id = Py,
+        .pe_in_slice = Px,
+      });
+    }
+  }
+
+  // Host I/O: per-slice input and output buffers. Each PE owns its
+  // own [N]u16 mailbox (Day 1 just stores slice_id as a sanity check).
+  // Day 2 swaps these for the model's [K]f16 input / [M]f16 output.
+  @export_name("Y", [*]u16, true);
+  @export_name("main", fn()void);
+}

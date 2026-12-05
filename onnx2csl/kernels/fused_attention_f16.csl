@@ -1,0 +1,224 @@
+// fused_attention_f16.csl — Q@K^T + Softmax + p@V on one PE,
+// mixed precision. v1.53.
+//
+// Mixed precision design:
+//
+//   - Host I/O buffers: Q, K_t, V, y all f16.
+//     - Q at d_k=64: 64 * 2 = 128 B  (was 256 B in v1.47)
+//     - K_t at d_k=64, N_k=64: 8 KB  (was 16 KB)
+//     - V at N_k=64, d_v=64: 8 KB    (was 16 KB)
+//   - Q@K^T matmul: full f16 (4 fmach/cycle vs 2 fmacs/cycle).
+//     scores accumulator is f16 — d_k=64 sums of f16 products of
+//     normally-distributed activations land in f16's representable
+//     range comfortably (typical scaled score magnitudes ~ 1.0).
+//   - Softmax body: f32. Polynomial coefficients (a0..a9) span 6+ OoM,
+//     a8 ≈ 2.48e-5 and a9 ≈ 2.76e-6 are subnormal in f16 and would
+//     flush. Cast scores f16→f32, run v1.34 polynomial verbatim,
+//     compute probs in f32, cast probs f32→f16 before p@V.
+//   - p@V matmul: full f16. y accumulator is f16 (N_k=64 sums of
+//     probabilities × V values, both f16 normal range).
+//   - Output y: cast nothing — already f16.
+//
+// Storage per PE at (N_k=64, d_k=d_v=64):
+//   Q[d_k]f16                 128 B
+//   K_t[d_k*N_k]f16             8 KB
+//   V[N_k*d_v]f16               8 KB
+//   scores_f16[N_k]f16        128 B
+//   scores_f32[N_k]f32        256 B
+//   acc[N_k]f32               256 B
+//   y[d_v]f16                 128 B
+//   10 a*_vec[N_k]f32         2.5 KB
+//   minK_vec[N_k]f32          256 B
+//   ----------------------------------
+//   total                    ~ 19.7 KB / 48 KB  (was ~36 KB at v1.47)
+//
+// Halved storage means we could nearly DOUBLE N_k/d_k/d_v before
+// the SRAM cap — this is the secondary win Hasan called out at v1.49.
+//
+// Precision caveats:
+//
+//   - Q@K^T accumulator in f16 at d_k=64 has ~10 mantissa bits and
+//     loses ~log2(64)=6 bits in worst-case sum precision → ~4 bits
+//     remaining, ~1.5 decimal digits. Adequate for argmax-stability
+//     of the downstream softmax. NOT bit-exact vs the f32 baseline.
+//   - At larger d_k (256, 768) the f16 accumulator may degrade enough
+//     to affect argmax. Document the d_k limit; v1.54 could ship a
+//     mixed-precision variant with f32 score accumulator if needed.
+//   - p@V at N_k=64: same analysis. Probability values are in [0, 1]
+//     and tightly clustered around 1/N_k = 0.0156, so the dynamic
+//     range is much smaller than Q@K^T — f16 noise is benign.
+//
+// Algorithm comments inline match v1.42/v1.47 fused_attention.csl.
+
+param memcpy_params;
+
+param N_k: i16;
+param d_k: i16;
+param d_v: i16;
+
+param a0_bits:  u32;
+param a1_bits:  u32;
+param a2_bits:  u32;
+param a3_bits:  u32;
+param a4_bits:  u32;
+param a5_bits:  u32;
+param a6_bits:  u32;
+param a7_bits:  u32;
+param a8_bits:  u32;
+param a9_bits:  u32;
+param negK_bits: u32;
+param inv_sqrt_dk_bits: u32;
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const math_lib  = @import_module("<math>");
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_t1    = @zeros([timestamp.tsc_size_words]u16);
+var tsc_t2    = @zeros([timestamp.tsc_size_words]u16);
+var tsc_t3    = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_t1_ptr:    [*]u16 = &tsc_t1;
+var tsc_t2_ptr:    [*]u16 = &tsc_t2;
+var tsc_t3_ptr:    [*]u16 = &tsc_t3;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// f16 host-facing buffers.
+var Q:   [d_k]f16 align(16);
+var K_t: [d_k * N_k]f16 align(16);
+var V:   [N_k * d_v]f16 align(16);
+var y:   [d_v]f16 align(16);
+
+// scores_f16: f16 accumulator for Q@K^T, then f16 probability vector
+// for p@V. scores_f32: f32 working buffer for the softmax body.
+var scores_f16: [N_k]f16 align(16);
+var scores_f32: [N_k]f32 align(16);
+var acc:        [N_k]f32 align(16);
+
+// Coefficient broadcast vectors stay f32 (a8/a9 subnormal in f16).
+var a0_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a0_bits));
+var a1_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a1_bits));
+var a2_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a2_bits));
+var a3_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a3_bits));
+var a4_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a4_bits));
+var a5_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a5_bits));
+var a6_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a6_bits));
+var a7_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a7_bits));
+var a8_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a8_bits));
+var a9_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, a9_bits));
+var minK_vec: [N_k]f32 align(16) = @constants([N_k]f32, @bitcast(f32, negK_bits));
+
+var Q_ptr:   [*]f16 = &Q;
+var K_t_ptr: [*]f16 = &K_t;
+var V_ptr:   [*]f16 = &V;
+var y_ptr:   [*]f16 = &y;
+
+const scores_f16_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scores_f16, .extent = N_k });
+const scores_f32_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &scores_f32, .extent = N_k });
+const acc_dsd        = @get_dsd(mem1d_dsd, .{ .base_address = &acc,        .extent = N_k });
+const y_dsd          = @get_dsd(mem1d_dsd, .{ .base_address = &y,          .extent = d_v });
+const minK_dsd       = @get_dsd(mem1d_dsd, .{ .base_address = &minK_vec,   .extent = N_k });
+const a0_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a0_vec, .extent = N_k });
+const a1_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a1_vec, .extent = N_k });
+const a2_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a2_vec, .extent = N_k });
+const a3_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a3_vec, .extent = N_k });
+const a4_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a4_vec, .extent = N_k });
+const a5_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a5_vec, .extent = N_k });
+const a6_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a6_vec, .extent = N_k });
+const a7_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a7_vec, .extent = N_k });
+const a8_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a8_vec, .extent = N_k });
+const a9_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &a9_vec, .extent = N_k });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // === STEP 1: scores_f16 = Q @ K^T  (full f16 matmul) ===
+  for (@range(i16, N_k)) |i| {
+    scores_f16[i] = @as(f16, 0.0);
+  }
+  timestamp.get_timestamp(&tsc_t1);
+
+  var K_t_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &K_t[0],
+      .extent = N_k,
+  });
+  for (@range(i16, d_k)) |k| {
+    const q_k: f16 = Q[k];
+    @fmach(scores_f16_dsd, scores_f16_dsd, K_t_row_dsd, q_k);
+    K_t_row_dsd = @increment_dsd_offset(K_t_row_dsd, N_k, f16);
+  }
+  timestamp.get_timestamp(&tsc_t2);
+
+  // === STEP 2: cast scores f16 -> f32 and apply 1/sqrt(d_k) scale ===
+  const inv_sqrt_dk: f32 = @bitcast(f32, inv_sqrt_dk_bits);
+  for (@range(i16, N_k)) |i| {
+    scores_f32[i] = @as(f32, scores_f16[i]) * inv_sqrt_dk;
+  }
+
+  // === STEP 3: max reduce (f32) ===
+  var m_max: f32 = math_lib.NEGATIVE_INF_f32;
+  @fmaxs(&m_max, m_max, scores_f32_dsd);
+
+  // === STEP 4: scores_f32 = max(scores_f32 - m_max, -K_clamp) ===
+  for (@range(i16, N_k)) |i| {
+    scores_f32[i] = scores_f32[i] - m_max;
+  }
+  @fmaxs(scores_f32_dsd, scores_f32_dsd, minK_dsd);
+
+  // === STEP 5: acc = poly_exp(scores_f32)  (f32 Horner) ===
+  @fmuls(acc_dsd, a9_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a8_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a7_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a6_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a5_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a4_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a3_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a2_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a1_dsd, acc_dsd); @fmuls(acc_dsd, acc_dsd, scores_f32_dsd);
+  @fadds(acc_dsd, a0_dsd, acc_dsd);
+
+  // === STEP 6: sum_e = sum(acc) ===
+  var sum_e: f32 = 0.0;
+  @fadds(&sum_e, sum_e, acc_dsd);
+  const inv_sum: f32 = math_lib.inv(sum_e);
+
+  // === STEP 7: probs (f32) -> scores_f16 in one cast loop ===
+  for (@range(i16, N_k)) |i| {
+    scores_f16[i] = @as(f16, acc[i] * inv_sum);
+  }
+  timestamp.get_timestamp(&tsc_t3);
+
+  // === STEP 8: y = scores_f16 @ V  (full f16 matmul) ===
+  for (@range(i16, d_v)) |i| {
+    y[i] = @as(f16, 0.0);
+  }
+  var V_row_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &V[0],
+      .extent = d_v,
+  });
+  for (@range(i16, N_k)) |m| {
+    const p_m: f16 = scores_f16[m];
+    @fmach(y_dsd, y_dsd, V_row_dsd, p_m);
+    V_row_dsd = @increment_dsd_offset(V_row_dsd, d_v, f16);
+  }
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(Q_ptr,   "Q");
+  @export_symbol(K_t_ptr, "K_t");
+  @export_symbol(V_ptr,   "V");
+  @export_symbol(y_ptr,   "y");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_t1_ptr,    "tsc_t1");
+  @export_symbol(tsc_t2_ptr,    "tsc_t2");
+  @export_symbol(tsc_t3_ptr,    "tsc_t3");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

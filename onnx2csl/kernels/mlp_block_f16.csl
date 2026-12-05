@@ -1,0 +1,125 @@
+// mlp_block_f16.csl — fused MLP block (Gemm -> ReLU -> Gemm). v1.65 Day 1.
+//
+// Computes y2 = W2 @ ReLU(W1 @ x + b1) + b2 in ONE launch on a single PE.
+//
+// Layer-by-layer baseline (separate kernels) does:
+//   memcpy x -> launch Gemm1 -> memcpy y1 -> host ReLU -> memcpy y1 ->
+//   launch Gemm2 -> memcpy y2
+// = 4 memcpys + 2 launches + 1 host pass per FFN block.
+//
+// Fused MLP does:
+//   memcpy x -> launch (Gemm1 + ReLU + Gemm2 all on-PE) -> memcpy y2
+// = 2 memcpys + 1 launch + 0 host passes.
+//
+// Saves: ~2 memcpys, 1 launch, 1 host roundtrip per FFN block. At
+// DistilBERT 6 layers × 1 FFN per layer = 6 savings × ~30 us silicon each
+// = ~180 us saved per inference.
+//
+// SCOPE (v1.65 Day 1): single-PE only. The width-sharded variant
+// requires an intra-slice all-gather of y1 between the two Gemms
+// (because Gemm2 needs ALL of y1 at each PE, but Gemm1 only produces
+// y1's per-PE slice). That's v1.65 Day 2+ work.
+//
+// Per-PE storage at hidden=16 intermediate=64 (toy):
+//   W1: 64*16*2 = 2 KB
+//   b1: 64*2    = 128 B
+//   W2: 16*64*2 = 2 KB
+//   b2: 16*2    = 32 B
+//   x:  16*2    = 32 B
+//   y1: 64*2    = 128 B
+//   y2: 16*2    = 32 B
+//   Total: ~4.4 KB / 47 KB                                         ✓
+//
+// Larger shapes (e.g. transformer MLP at hidden=64 intermediate=256)
+// don't fit single-PE — W1+W2 alone is 64 KB. Multi-PE shard required.
+
+param memcpy_params;
+
+param HIDDEN: i16;     // input + output dim (same: MLP block is hidden->hidden)
+param INTER:  i16;     // intermediate dim (typically 4 * HIDDEN)
+
+const sys_mod   = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end   = @zeros([timestamp.tsc_size_words]u16);
+var tsc_start_ptr: [*]u16 = &tsc_start;
+var tsc_end_ptr:   [*]u16 = &tsc_end;
+
+// Per-PE weights (static, staged once at session load).
+var W1: [@as(i32, INTER)  * @as(i32, HIDDEN)]f16 align(16);
+var b1: [INTER]f16 align(16);
+var W2: [@as(i32, HIDDEN) * @as(i32, INTER)]f16 align(16);
+var b2: [HIDDEN]f16 align(16);
+
+// Per-call I/O + intermediate.
+var x:  [HIDDEN]f16 align(16);
+var y1: [INTER]f16  align(16);
+var y2: [HIDDEN]f16 align(16);
+
+var W1_ptr: [*]f16 = &W1;
+var b1_ptr: [*]f16 = &b1;
+var W2_ptr: [*]f16 = &W2;
+var b2_ptr: [*]f16 = &b2;
+var x_ptr:  [*]f16 = &x;
+var y2_ptr: [*]f16 = &y2;
+
+const y1_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &y1, .extent = INTER  });
+const y2_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &y2, .extent = HIDDEN });
+const b1_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &b1, .extent = INTER  });
+const b2_dsd  = @get_dsd(mem1d_dsd, .{ .base_address = &b2, .extent = HIDDEN });
+
+fn main() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // === Gemm1: y1 = W1 @ x ===
+  // W1 is [INTER, HIDDEN] col-major (W1[i, k] at offset k*INTER + i).
+  // Outer loop over K=HIDDEN; broadcast x[k] across all INTER rows of W1.
+  var i: i16 = 0;
+  while (i < INTER) : (i += 1) { y1[i] = @as(f16, 0.0); }
+
+  var W1_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W1, .extent = INTER });
+  for (@range(i16, HIDDEN)) |k| {
+    @fmach(y1_dsd, y1_dsd, W1_col_dsd, x[k]);
+    W1_col_dsd = @increment_dsd_offset(W1_col_dsd, INTER, f16);
+  }
+  // y1 += b1
+  @faddh(y1_dsd, y1_dsd, b1_dsd);
+  // ReLU: scalar loop (CSL 2.10 has no DSD vec-max-with-zero;
+  //   matches v1.70 batched-gemm convention).
+  var j: i16 = 0;
+  while (j < INTER) : (j += 1) {
+    if (y1[j] < @as(f16, 0.0)) { y1[j] = @as(f16, 0.0); }
+  }
+
+  // === Gemm2: y2 = W2 @ y1 ===
+  // W2 is [HIDDEN, INTER] col-major (W2[i, k] at offset k*HIDDEN + i).
+  var ii: i16 = 0;
+  while (ii < HIDDEN) : (ii += 1) { y2[ii] = @as(f16, 0.0); }
+
+  var W2_col_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W2, .extent = HIDDEN });
+  for (@range(i16, INTER)) |k| {
+    @fmach(y2_dsd, y2_dsd, W2_col_dsd, y1[k]);
+    W2_col_dsd = @increment_dsd_offset(W2_col_dsd, HIDDEN, f16);
+  }
+  // y2 += b2
+  @faddh(y2_dsd, y2_dsd, b2_dsd);
+
+  timestamp.get_timestamp(&tsc_end);
+  timestamp.disable_tsc();
+
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(W1_ptr, "W1");
+  @export_symbol(b1_ptr, "b1");
+  @export_symbol(W2_ptr, "W2");
+  @export_symbol(b2_ptr, "b2");
+  @export_symbol(x_ptr,  "x");
+  @export_symbol(y2_ptr, "y2");
+  @export_symbol(tsc_start_ptr, "tsc_start");
+  @export_symbol(tsc_end_ptr,   "tsc_end");
+  @export_symbol(main);
+}

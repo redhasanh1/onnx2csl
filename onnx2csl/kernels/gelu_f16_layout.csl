@@ -1,0 +1,38 @@
+// gelu_f16_layout.csl — 1xN strip layout for on-PE polynomial GELU.
+// v1.65 Day 10.
+
+param N: u16;        // PE strip width
+param D: u16;        // per-PE GELU vector length
+param q0_bits: u32;
+param q1_bits: u32;
+param q2_bits: u32;
+param q3_bits: u32;
+param q4_bits: u32;
+param q5_bits: u32;
+param q6_bits: u32;
+param q7_bits: u32;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = N,
+  .height = 1,
+});
+
+layout {
+  @set_rectangle(N, 1);
+
+  for (@range(i16, N)) |i| {
+    @set_tile_code(i, 0, "pe_program.csl", .{
+      .memcpy_params = memcpy.get_params(i),
+      .D = @as(i16, D),
+      .q0_bits = q0_bits, .q1_bits = q1_bits, .q2_bits = q2_bits,
+      .q3_bits = q3_bits, .q4_bits = q4_bits, .q5_bits = q5_bits,
+      .q6_bits = q6_bits, .q7_bits = q7_bits,
+    });
+  }
+
+  @export_name("x", [*]f16, true);
+  @export_name("y", [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

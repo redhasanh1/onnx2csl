@@ -1,0 +1,15 @@
+{
+  "N": 16,
+  "D": 768,
+  "polynomial_degree": 11,
+  "cycles_max": 76845,
+  "cycles_min": 76845,
+  "cycles_mean": 76845.0,
+  "wall_us_at_850mhz": 90.40588235294118,
+  "max_abs_err_vs_scipy_erf": 0.004228383302688599,
+  "mean_abs_err_vs_scipy_erf": 0.002397522097453475,
+  "input_range": [
+    -3.0,
+    3.0
+  ]
+}

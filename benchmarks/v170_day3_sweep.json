@@ -1,0 +1,69 @@
+{
+  "version": "v1.70 Day 3",
+  "kernel": "batched_gemm (1-Gemm + ReLU per slice) + tsc instrumentation",
+  "_status": "PASS — wafer-parallel batching is REAL at small B. cycles_max(B=8) is 0.11% over cycles_max(B=1).",
+
+  "_question": "At a FIXED compute shape, does cycles_max scale flat with B (true wafer-parallel) or linearly (sequential in disguise)?",
+  "_answer": "FLAT. cycles_max(B=8) / cycles_max(B=1) = 5660 / 5654 = 1.00106. Bar was 5%; we hit 0.11%.",
+
+  "fixed_shape": {
+    "M": 64, "K": 128, "width": 2, "M_per_pe": 32,
+    "dtype": "fp16",
+    "per_pe_storage_bytes": 8576,
+    "per_pe_storage_pct_of_budget": 18.3,
+    "_note": "8.4 KB / 48 KB SRAM — tons of headroom; bigger shapes possible"
+  },
+
+  "sweep": [
+    {"batch_size": 1, "fabric": "9x3",  "PEs_total":  2, "cycles_max": 5654, "cycles_min": 5652, "cycles_mean": 5653.0, "cycles_std": 1.00, "delta_vs_B1_pct": 0.000, "max_abs_err": 3.29e-3, "correct": true},
+    {"batch_size": 2, "fabric": "9x4",  "PEs_total":  4, "cycles_max": 5657, "cycles_min": 5652, "cycles_mean": 5654.0, "cycles_std": 1.87, "delta_vs_B1_pct": 0.053, "max_abs_err": 6.82e-3, "correct": true},
+    {"batch_size": 4, "fabric": "9x6",  "PEs_total":  8, "cycles_max": 5657, "cycles_min": 5652, "cycles_mean": 5654.2, "cycles_std": 1.71, "delta_vs_B1_pct": 0.053, "max_abs_err": 1.02e-2, "correct": true},
+    {"batch_size": 8, "fabric": "9x10", "PEs_total": 16, "cycles_max": 5660, "cycles_min": 5652, "cycles_mean": 5655.5, "cycles_std": 2.62, "delta_vs_B1_pct": 0.106, "max_abs_err": 1.12e-2, "correct": true}
+  ],
+
+  "acceptance_bar": {
+    "rule": "cycles_max(B) within 5% of cycles_max(B=1) for all measured B",
+    "worst_case_measured": "cycles_max(B=8) = 5660 vs cycles_max(B=1) = 5654 -> 0.106%",
+    "passed": true,
+    "headroom": "47x under the 5% bar"
+  },
+
+  "_what_this_proves": [
+    "At a fixed per-slice compute shape, scaling from B=1 to B=8 adds only 6 cycles (0.11%) to the critical path.",
+    "Each slice runs in essentially the same wall-clock time it would in isolation -> the WSE-2 actually IS executing slices in parallel.",
+    "No memory bus contention at small B (each slice's W/x/y is on its own PEs, no inter-PE traffic).",
+    "No host-side serialization in the launch path (one launch covers all B slices).",
+    "Throughput scaling at B=8: 8x latency-equivalent work in 1.001x cycles -> theoretical 7.99x speedup over B=1 single-instance for the same work."
+  ],
+
+  "_what_this_doesnt_prove": [
+    "B=16 and B=32 still flat. Day 5 measures those (fabric height grows linearly with B; B=32 needs fabric height 34, well within wafer height).",
+    "Throughput vs sequential v1.61.5 orchestrator at B=32. Day 5 measurement.",
+    "Multi-Gemm composition. Day 4 chains LN + attention + FFN per slice.",
+    "Correctness on f32 reference (these are vs f32 numpy on f16-cast inputs — apples-to-apples for fp16, but doesn't catch f32 precision regressions)."
+  ],
+
+  "_anatomy_of_the_6_cycle_drift": [
+    "B=1: 5654 cycles. B=2: 5657 (+3). B=4: 5657 (still +3, suggesting B=2 captured the constant overhead).",
+    "B=8: 5660 (+6 total, +3 incremental over B=4).",
+    "Pattern looks like O(log B) variance, not O(B) — consistent with host-driver dispatch jitter, NOT compute contention.",
+    "Per-PE cycles_min stays at 5652 across all B — the FASTEST PE is identical regardless of B; only the slowest drifts by ~6 cycles."
+  ],
+
+  "_baseline_comparison": {
+    "matmul_f16_v1_49": "K=64 M=128: 6,772 cyc (single-instance)",
+    "this_kernel_B1":   "K=128 M=64 (transposed shape, same FMA count): 5,654 cyc",
+    "_caveat": "Different shape (we have M=64 K=128; matmul_f16 had M=128 K=64) so direct cycle comparison isn't apples-to-apples. What matters for Day 3 is the BAND (B sweep at fixed shape), which is unambiguous."
+  },
+
+  "_design_decisions_validated": [
+    "Day 1 architectural call (skip collectives_2d): correct. No color exhaustion, no per-B color budget, fabric tiles cleanly at any B.",
+    "Day 2 shared-W broadcast via memcpy_h2d height=B: correct. Same per-PE cycles regardless of B.",
+    "Day 2 per-slice x via memcpy_h2d_rowbcast: correct. Each slice gets different x, computes different y, no contention.",
+    "Scalar ReLU: correct call to skip the DSD swap. CSL 2.10 doesn't expose @fmaxh with scalar broadcast (verified across the repo)."
+  ],
+
+  "_repro": "WSL Ubuntu: bash /mnt/c/.../experiments/batched_gemm/run_sweep_in_wsl.sh -> writes B{1,2,4,8}.json under /tmp/batched_gemm_sweep/results/",
+
+  "_next": "Day 4: chain multiple kernels per slice (DistilBERT-shaped composition: LN + Gemm + ReLU + Gemm + LN per slice). Day 5: emitter wiring (--batch-parallel) + measurement at B={16, 32} against the sequential v1.61.5 baseline. THIS is the commit that flips the silicon-access pitch number."
+}

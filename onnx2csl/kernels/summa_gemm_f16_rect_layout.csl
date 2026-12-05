@@ -1,0 +1,56 @@
+// summa_gemm_f16_rect_layout.csl — P_col x P_row PE grid, FP16
+// rectangular SUMMA. v1.62 Day 4 (Option A).
+//
+// Algorithm: K shards along X (P_col axis). B is held full-K per
+// PE, sharded only on N. Only mpi_x is used; mpi_y is unused.
+//
+// Convention: caller MUST pass P_col >= P_row (the wider axis carries
+// the K-shards). Asymmetric configs with P_row > P_col should be
+// transposed by the caller (swap A/B roles).
+
+param P_row:  u16;
+param P_col:  u16;
+param Mt:     u16;
+param Kt:     u16;
+param Nt:     u16;
+param K_full: u16;   // = P_col * Kt
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = P_col,
+  .height = P_row
+});
+
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(P_col, P_row);
+
+  var Px: u16 = 0;
+  while (Px < P_col) : (Px += 1) {
+    var Py: u16 = 0;
+    const memcpy_params = memcpy.get_params(Px);
+    while (Py < P_row) : (Py += 1) {
+      const c2d_params = c2d.get_params(Px, Py, .{
+        .x_colors      = .{ @get_color(0),         @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+        .y_colors      = .{ @get_color(4),         @get_color(5) },
+        .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+      });
+      @set_tile_code(Px, Py, "pe_program.csl", .{
+        .memcpy_params = memcpy_params,
+        .c2d_params = c2d_params,
+        .Mt = @as(i16, Mt),
+        .Kt = @as(i16, Kt),
+        .Nt = @as(i16, Nt),
+        .K_full = @as(i16, K_full),
+      });
+    }
+  }
+
+  @export_name("A", [*]f16, true);
+  @export_name("B", [*]f16, true);
+  @export_name("C", [*]f16, true);
+  @export_name("tsc_start", [*]u16, true);
+  @export_name("tsc_end",   [*]u16, true);
+  @export_name("main", fn()void);
+}

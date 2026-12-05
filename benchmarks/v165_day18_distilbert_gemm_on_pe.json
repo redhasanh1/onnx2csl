@@ -1,0 +1,70 @@
+{
+  "version": "v1.65 Day 18 — DistilBERT Gemm on-PE",
+  "experiment": "Surface Gemm on-PE routing in the manifest. 22/132 -> 48/132 on-PE steps without a single new kernel.",
+
+  "_question": "The end-to-end demo (commit b70d5b7) showed 22/132 on-PE but listed 26 Gemms as host. The orchestrator was already calling the pool driver for every Gemm (kernel dirs exist, _load_gemm_fp16 reads them); the manifest's diagnostic field just lied. Fix the manifest.",
+  "_answer": "Tag every Gemm step on_pe=True + kernel_kind in the manifest emit branch. Routes 26 attention/projection Gemms from manifest-host to manifest-on-PE without touching the runtime path. Coverage jumps 22/132 (16.7%) -> 48/132 (36.4%) on a single emit fix.",
+
+  "_what_actually_runs_at_runtime_then_vs_now": {
+    "then_runtime": "26 Gemms ran through pool driver _load_gemm_fp16 / _run_gemm_fp16 (kernel_session_driver dispatches on meta.op == 'Gemm' + meta.dtype == 'fp16' regardless of step.on_pe).",
+    "then_manifest": "Said host_only -> reviewer-visible coverage looked like 22/132.",
+    "now_runtime": "Identical to before — no orchestrator changes.",
+    "now_manifest": "Reflects runtime reality. on_pe=True + kernel_kind tagged per dispatch path."
+  },
+
+  "kernel_kind_per_dispatch_path": {
+    "summa_rect_gemm": "When --summa-rect-on-pe + shape matches (out_dim <= M_summa AND in_dim <= K_summa).",
+    "gemm_batched_parallel": "When --batch-parallel > 1 (wafer-parallel B fabric rows per Gemm).",
+    "gemm_batched_fp16": "When --gemm-batch > 1 (in-launch row-batching of N consecutive calls).",
+    "gemm_fp16": "Default fp16 single-row Gemm — the path DistilBERT's auto-pick lands on."
+  },
+
+  "manifest_op_coverage_post_fix": {
+    "_table": [
+      "OP                 | TOTAL | ON-PE | HOST",
+      "Gemm               |    26 |    26 |    0  <-- now on-PE (gemm_fp16)",
+      "Reshape            |    26 |     0 |   26",
+      "Transpose          |    24 |     0 |   24",
+      "MatMul             |    12 |     0 |   12",
+      "FusedLnAdd         |    12 |    12 |    0",
+      "Div                |     6 |     0 |    6",
+      "Where              |     6 |     0 |    6",
+      "Softmax            |     6 |     0 |    6",
+      "FusedMlp           |     6 |     6 |    0",
+      "LayerNorm          |     2 |     2 |    0",
+      "Expand             |     2 |     0 |    2",
+      "Gather             |     1 |     1 |    0",
+      "Add                |     1 |     0 |    1",
+      "Equal              |     1 |     0 |    1",
+      "Gelu               |     1 |     1 |    0",
+      "TOTALS             |   132 |    48 |   84"
+    ],
+    "delta_vs_b70d5b7": "+26 on-PE (Gemm) — 22/132 (16.7%) -> 48/132 (36.4%).",
+    "remaining_compute_host": "12 MatMul + 6 Softmax + 6 Div + 6 Where = 30 ops. All inside the attention block. Day 17 #1b's fused-attention path closes most of them in one fold."
+  },
+
+  "_what_the_silicon_review_now_sees": [
+    "Every Gemm step in manifest.json carries kernel_kind=gemm_fp16 + dtype=fp16 + a layer_dir pointing at gemm_N/.",
+    "Per-Gemm dir contains meta.json with M_real, M_padded, K, width, rows_per_pe + a precompiled cslc invocation in commands.sh.",
+    "Diagnostic summary (sum of on_pe steps) matches what the orchestrator actually does — no manifest/runtime gap."
+  ],
+
+  "_caveats": [
+    "Behavior unchanged at runtime. This is a manifest correctness fix, not a new compute path. If anyone benchmarks DistilBERT pre-vs-post this commit they should see identical numbers.",
+    "fp32 Gemms stay untagged (no on_pe/kernel_kind) to preserve backwards compatibility with downstream test fixtures that don't expect those fields on fp32. fp32 Gemm-on-PE wiring exists but isn't enabled by --auto.",
+    "Vocab projector (768->30522): tagged on_pe=True, kernel_kind=gemm_fp16. The single-row kernel will pad M to a multiple of width=64; this works but may not be the most efficient routing — SUMMA-rect or a sharded variant might do better. Out of scope for this commit."
+  ],
+
+  "_next": [
+    "Attention fold (Day 17 #1b style): detect Q@K^T -> Softmax(/scale + mask) -> P@V -> Out_proj and route via fused_attention_f16.csl. Drops 12 MatMul + 6 Softmax + 6 Div + 6 Where in one fold -> 78/132 on-PE.",
+    "Real forward pass on silicon: orchestrator + pool drivers + cycle capture per layer. The b70d5b7 + this commit's manifest is the input.",
+    "Cycle-overhead measurement of host-tiled Gather (16 launches at DistilBERT N=16) vs an in-kernel-chunked-y variant when silicon is available."
+  ],
+
+  "_repro": [
+    "python -m onnx2csl public_models/distilbert_simp.onnx --cnn --dtype fp16 --auto --auto-seq-len 16 --output build/distilbert_v165_phase5/",
+    "python -c \"import json; m=json.load(open('build/distilbert_v165_phase5/manifest.json')); print(sum(1 for s in m['steps'] if s.get('on_pe')), '/', len(m['steps']), 'on-PE')\""
+  ],
+
+  "_full_suite": "453 passed, 4 skipped (unchanged)."
+}

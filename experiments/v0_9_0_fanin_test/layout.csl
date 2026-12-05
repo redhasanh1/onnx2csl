@@ -1,0 +1,32 @@
+// layout.csl — 1x3 strip [source_a, sink, source_b].
+
+param MEMCPYD2H_DATA_1_ID: i16;
+
+const Ca: color = @get_color(6);
+const Cb: color = @get_color(7);
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = 3,
+  .height = 1,
+  .MEMCPYD2H_1 = MEMCPYD2H_DATA_1_ID,
+});
+
+layout {
+  @set_rectangle(3, 1);
+
+  @set_tile_code(0, 0, "source_a.csl", .{
+    .Ca = Ca,
+    .memcpy_params = memcpy.get_params(0),
+  });
+
+  @set_tile_code(1, 0, "sink.csl", .{
+    .Ca = Ca,
+    .Cb = Cb,
+    .memcpy_params = memcpy.get_params(1),
+  });
+
+  @set_tile_code(2, 0, "source_b.csl", .{
+    .Cb = Cb,
+    .memcpy_params = memcpy.get_params(2),
+  });
+}

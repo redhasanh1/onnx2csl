@@ -1,0 +1,12 @@
+{
+  "version": "v1.34",
+  "N": 4,
+  "D": 64,
+  "cycles_max": 3700,
+  "cycles_mean": 3699.75,
+  "wall_us_at_850mhz": 4.352941176470588,
+  "max_abs_err_vs_scipy": 7.173418998718262e-05,
+  "row_sum_min": 0.9999997615814209,
+  "row_sum_max": 1.0,
+  "argmax_match": "4/4"
+}

@@ -1,0 +1,44 @@
+// Probe: does CSL 2.10 expose cb16 (Cerebras 16-bit float) as a usable
+// scalar type with arithmetic builtins?
+//
+// Compile-only test. Tries:
+//   1) declare cb16 vars
+//   2) cast f32 <-> cb16
+//   3) DSD-vectorize fmac equivalent
+//
+// If any step fails, we learn what cb16 actually supports.
+
+param memcpy_params;
+
+const D: i16 = 16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var x: [D] cb16 align(16);
+var y: [D] cb16 align(16);
+var acc_f32: [D] f32 align(16);
+
+var x_ptr: [*]cb16 = &x;
+var y_ptr: [*]cb16 = &y;
+
+const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = D });
+const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &y, .extent = D });
+const acc_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &acc_f32, .extent = D });
+
+fn main() void {
+  // Cast cb16 -> f32 -> cb16 round trip
+  var i: i16 = 0;
+  while (i < D) : (i += 1) {
+    const xv: cb16 = x[i];
+    const xf: f32 = @as(f32, xv);
+    acc_f32[i] = xf;
+    y[i] = @as(cb16, acc_f32[i]);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(main);
+}

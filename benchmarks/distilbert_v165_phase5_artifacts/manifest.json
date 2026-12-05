@@ -1,0 +1,1837 @@
+{
+  "input_shape": [
+    1,
+    16
+  ],
+  "input_tensor_name": "input_ids",
+  "input_tensor_names": [
+    "input_ids",
+    "attention_mask"
+  ],
+  "output_tensor_name": "logits",
+  "steps": [
+    {
+      "name": "/distilbert/embeddings/word_embeddings/Gather",
+      "inputs": [
+        "input_ids"
+      ],
+      "output": "/distilbert/embeddings/word_embeddings/Gather_output_0",
+      "op": "Gather",
+      "axis": 0,
+      "mode": "data_const",
+      "layer_dir": "gather_0",
+      "on_pe": true,
+      "kernel_kind": "gather_multi_host_tiled",
+      "V": 30522,
+      "D": 768,
+      "kernel_N": 1,
+      "N_HOST": 16,
+      "N_HOST_TILE": 1,
+      "P_col": 2048,
+      "V_per_pe": 15,
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/embeddings/Add",
+      "inputs": [
+        "/distilbert/embeddings/word_embeddings/Gather_output_0"
+      ],
+      "output": "/distilbert/embeddings/Add_output_0",
+      "op": "Add",
+      "layer_dir": "binop_0"
+    },
+    {
+      "name": "/distilbert/embeddings/LayerNorm/Add_1",
+      "inputs": [
+        "/distilbert/embeddings/Add_output_0"
+      ],
+      "output": "/distilbert/embeddings/LayerNorm/Add_1_output_0",
+      "op": "LayerNorm",
+      "axis": -1,
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "layernorm_0",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/q_lin/MatMul",
+      "inputs": [
+        "/distilbert/embeddings/LayerNorm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/q_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_0",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Reshape",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/q_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Reshape_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Transpose",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Reshape_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Transpose_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/k_lin/MatMul",
+      "inputs": [
+        "/distilbert/embeddings/LayerNorm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/k_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_1",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_1",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/k_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Reshape_1_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/v_lin/MatMul",
+      "inputs": [
+        "/distilbert/embeddings/LayerNorm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/v_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_2",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_2",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/v_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Reshape_2_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Transpose_1",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Reshape_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Transpose_1_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Div",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Transpose_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Div_output_0",
+      "op": "Div",
+      "layer_dir": "binop_1"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Transpose_2",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Reshape_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Transpose_2_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Div_output_0",
+        "/distilbert/transformer/layer.0/attention/Transpose_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/MatMul_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Equal",
+      "inputs": [
+        "attention_mask"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Equal_output_0",
+      "op": "Equal",
+      "layer_dir": "equal_0"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_3",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Equal_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Reshape_3_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        -1,
+        1,
+        1,
+        16
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Expand",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Reshape_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Expand_output_0",
+      "op": "Expand",
+      "target_shape": [
+        1,
+        12,
+        16,
+        16
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Where",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Expand_output_0",
+        "/distilbert/transformer/layer.0/attention/MatMul_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Where_output_0",
+      "op": "Where",
+      "layer_dir": "where_0",
+      "const_keys": [
+        "x"
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Softmax",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Where_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Softmax_output_0",
+      "op": "Softmax",
+      "axis": 3
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/MatMul_1",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Softmax_output_0",
+        "/distilbert/transformer/layer.0/attention/Transpose_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/MatMul_1_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Transpose_3",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/MatMul_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Transpose_3_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/Reshape_4",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Transpose_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/Reshape_4_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        768
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.0/attention/out_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Reshape_4_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/attention/out_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_3",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.0/sa_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/out_lin/Add_output_0",
+        "/distilbert/embeddings/LayerNorm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/sa_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_0",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "fused_mlp_/distilbert/transformer/layer.0/ffn/lin2/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.0/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/ffn/lin2/Add_output_0",
+      "op": "FusedMlp",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "activation": "gelu",
+      "layer_dir": "fused_mlp_0",
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.0/output_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.0/ffn/lin2/Add_output_0",
+        "/distilbert/transformer/layer.0/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.0/output_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_1",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/q_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.0/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/q_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_4",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Reshape",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/q_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Reshape_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Transpose",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Reshape_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Transpose_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/k_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.0/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/k_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_5",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_1",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/k_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Reshape_1_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/v_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.0/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/v_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_6",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_2",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/v_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Reshape_2_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Transpose_1",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Reshape_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Transpose_1_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Div",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Transpose_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Div_output_0",
+      "op": "Div",
+      "layer_dir": "binop_2"
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Transpose_2",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Reshape_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Transpose_2_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Div_output_0",
+        "/distilbert/transformer/layer.1/attention/Transpose_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/MatMul_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_3",
+      "inputs": [
+        "/distilbert/transformer/layer.0/attention/Equal_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Reshape_3_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        1,
+        1,
+        16
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Expand",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Reshape_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Expand_output_0",
+      "op": "Expand",
+      "target_shape": [
+        1,
+        12,
+        16,
+        16
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Where",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Expand_output_0",
+        "/distilbert/transformer/layer.1/attention/MatMul_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Where_output_0",
+      "op": "Where",
+      "layer_dir": "where_1",
+      "const_keys": [
+        "x"
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Softmax",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Where_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Softmax_output_0",
+      "op": "Softmax",
+      "axis": 3
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/MatMul_1",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Softmax_output_0",
+        "/distilbert/transformer/layer.1/attention/Transpose_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/MatMul_1_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Transpose_3",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/MatMul_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Transpose_3_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/Reshape_4",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Transpose_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/Reshape_4_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        768
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.1/attention/out_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Reshape_4_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/attention/out_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_7",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.1/sa_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/out_lin/Add_output_0",
+        "/distilbert/transformer/layer.0/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/sa_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_2",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "fused_mlp_/distilbert/transformer/layer.1/ffn/lin2/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.1/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/ffn/lin2/Add_output_0",
+      "op": "FusedMlp",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "activation": "gelu",
+      "layer_dir": "fused_mlp_1",
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.1/output_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.1/ffn/lin2/Add_output_0",
+        "/distilbert/transformer/layer.1/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.1/output_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_3",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/q_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.1/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/q_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_8",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Reshape",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/q_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Reshape_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Transpose",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Reshape_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Transpose_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/k_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.1/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/k_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_9",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Reshape_1",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/k_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Reshape_1_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/v_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.1/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/v_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_10",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Reshape_2",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/v_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Reshape_2_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Transpose_1",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Reshape_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Transpose_1_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Div",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Transpose_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Div_output_0",
+      "op": "Div",
+      "layer_dir": "binop_3"
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Transpose_2",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Reshape_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Transpose_2_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Div_output_0",
+        "/distilbert/transformer/layer.2/attention/Transpose_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/MatMul_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Where",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Expand_output_0",
+        "/distilbert/transformer/layer.2/attention/MatMul_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Where_output_0",
+      "op": "Where",
+      "layer_dir": "where_2",
+      "const_keys": [
+        "x"
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Softmax",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Where_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Softmax_output_0",
+      "op": "Softmax",
+      "axis": 3
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/MatMul_1",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Softmax_output_0",
+        "/distilbert/transformer/layer.2/attention/Transpose_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/MatMul_1_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Transpose_3",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/MatMul_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Transpose_3_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/Reshape_4",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Transpose_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/Reshape_4_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        768
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.2/attention/out_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/Reshape_4_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/attention/out_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_11",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.2/sa_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.2/attention/out_lin/Add_output_0",
+        "/distilbert/transformer/layer.1/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/sa_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_4",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "fused_mlp_/distilbert/transformer/layer.2/ffn/lin2/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.2/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/ffn/lin2/Add_output_0",
+      "op": "FusedMlp",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "activation": "gelu",
+      "layer_dir": "fused_mlp_2",
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.2/output_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.2/ffn/lin2/Add_output_0",
+        "/distilbert/transformer/layer.2/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.2/output_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_5",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/q_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.2/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/q_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_12",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Reshape",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/q_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Reshape_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Transpose",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Reshape_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Transpose_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/k_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.2/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/k_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_13",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Reshape_1",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/k_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Reshape_1_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/v_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.2/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/v_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_14",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Reshape_2",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/v_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Reshape_2_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Transpose_1",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Reshape_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Transpose_1_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Div",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Transpose_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Div_output_0",
+      "op": "Div",
+      "layer_dir": "binop_4"
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Transpose_2",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Reshape_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Transpose_2_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Div_output_0",
+        "/distilbert/transformer/layer.3/attention/Transpose_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/MatMul_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Where",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Expand_output_0",
+        "/distilbert/transformer/layer.3/attention/MatMul_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Where_output_0",
+      "op": "Where",
+      "layer_dir": "where_3",
+      "const_keys": [
+        "x"
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Softmax",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Where_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Softmax_output_0",
+      "op": "Softmax",
+      "axis": 3
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/MatMul_1",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Softmax_output_0",
+        "/distilbert/transformer/layer.3/attention/Transpose_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/MatMul_1_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Transpose_3",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/MatMul_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Transpose_3_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/Reshape_4",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Transpose_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/Reshape_4_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        768
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.3/attention/out_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/Reshape_4_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/attention/out_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_15",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.3/sa_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.3/attention/out_lin/Add_output_0",
+        "/distilbert/transformer/layer.2/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/sa_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_6",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "fused_mlp_/distilbert/transformer/layer.3/ffn/lin2/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.3/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/ffn/lin2/Add_output_0",
+      "op": "FusedMlp",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "activation": "gelu",
+      "layer_dir": "fused_mlp_3",
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.3/output_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.3/ffn/lin2/Add_output_0",
+        "/distilbert/transformer/layer.3/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.3/output_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_7",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/q_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.3/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/q_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_16",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Reshape",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/q_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Reshape_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Transpose",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Reshape_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Transpose_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/k_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.3/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/k_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_17",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Reshape_1",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/k_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Reshape_1_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/v_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.3/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/v_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_18",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Reshape_2",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/v_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Reshape_2_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Transpose_1",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Reshape_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Transpose_1_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Div",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Transpose_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Div_output_0",
+      "op": "Div",
+      "layer_dir": "binop_5"
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Transpose_2",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Reshape_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Transpose_2_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Div_output_0",
+        "/distilbert/transformer/layer.4/attention/Transpose_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/MatMul_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Where",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Expand_output_0",
+        "/distilbert/transformer/layer.4/attention/MatMul_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Where_output_0",
+      "op": "Where",
+      "layer_dir": "where_4",
+      "const_keys": [
+        "x"
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Softmax",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Where_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Softmax_output_0",
+      "op": "Softmax",
+      "axis": 3
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/MatMul_1",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Softmax_output_0",
+        "/distilbert/transformer/layer.4/attention/Transpose_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/MatMul_1_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Transpose_3",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/MatMul_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Transpose_3_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/Reshape_4",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Transpose_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/Reshape_4_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        768
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.4/attention/out_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/Reshape_4_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/attention/out_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_19",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.4/sa_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.4/attention/out_lin/Add_output_0",
+        "/distilbert/transformer/layer.3/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/sa_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_8",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "fused_mlp_/distilbert/transformer/layer.4/ffn/lin2/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.4/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/ffn/lin2/Add_output_0",
+      "op": "FusedMlp",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "activation": "gelu",
+      "layer_dir": "fused_mlp_4",
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.4/output_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.4/ffn/lin2/Add_output_0",
+        "/distilbert/transformer/layer.4/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.4/output_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_9",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/q_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.4/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/q_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_20",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Reshape",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/q_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Reshape_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Transpose",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Reshape_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Transpose_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/k_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.4/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/k_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_21",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Reshape_1",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/k_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Reshape_1_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/v_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.4/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/v_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_22",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Reshape_2",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/v_lin/Add_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Reshape_2_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        12,
+        64
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Transpose_1",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Reshape_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Transpose_1_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Div",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Transpose_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Div_output_0",
+      "op": "Div",
+      "layer_dir": "binop_6"
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Transpose_2",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Reshape_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Transpose_2_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Div_output_0",
+        "/distilbert/transformer/layer.5/attention/Transpose_2_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/MatMul_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Where",
+      "inputs": [
+        "/distilbert/transformer/layer.1/attention/Expand_output_0",
+        "/distilbert/transformer/layer.5/attention/MatMul_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Where_output_0",
+      "op": "Where",
+      "layer_dir": "where_5",
+      "const_keys": [
+        "x"
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Softmax",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Where_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Softmax_output_0",
+      "op": "Softmax",
+      "axis": 3
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/MatMul_1",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Softmax_output_0",
+        "/distilbert/transformer/layer.5/attention/Transpose_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/MatMul_1_output_0",
+      "op": "MatMul",
+      "dtype": "fp16"
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Transpose_3",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/MatMul_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Transpose_3_output_0",
+      "op": "Transpose",
+      "perm": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/Reshape_4",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Transpose_3_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/Reshape_4_output_0",
+      "op": "Reshape",
+      "target_shape": [
+        1,
+        -1,
+        768
+      ]
+    },
+    {
+      "name": "/distilbert/transformer/layer.5/attention/out_lin/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/Reshape_4_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/attention/out_lin/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_23",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.5/sa_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.5/attention/out_lin/Add_output_0",
+        "/distilbert/transformer/layer.4/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/sa_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_10",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "fused_mlp_/distilbert/transformer/layer.5/ffn/lin2/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.5/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/ffn/lin2/Add_output_0",
+      "op": "FusedMlp",
+      "in_dim": 768,
+      "inter_dim": 3072,
+      "out_dim": 768,
+      "activation": "gelu",
+      "layer_dir": "fused_mlp_5",
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "fused_mlp_2d",
+      "B": 16,
+      "P_row": 32,
+      "P_col": 32,
+      "H_per_pe": 24,
+      "I_per_pe": 96
+    },
+    {
+      "name": "fused_ln_add_/distilbert/transformer/layer.5/output_layer_norm/Add_1",
+      "inputs": [
+        "/distilbert/transformer/layer.5/ffn/lin2/Add_output_0",
+        "/distilbert/transformer/layer.5/sa_layer_norm/Add_1_output_0"
+      ],
+      "output": "/distilbert/transformer/layer.5/output_layer_norm/Add_1_output_0",
+      "op": "FusedLnAdd",
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "fused_ln_add_11",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/vocab_transform/MatMul",
+      "inputs": [
+        "/distilbert/transformer/layer.5/output_layer_norm/Add_1_output_0"
+      ],
+      "output": "/vocab_transform/Add_output_0",
+      "op": "Gemm",
+      "layer_dir": "gemm_24",
+      "in_dim": 768,
+      "out_dim": 768,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    },
+    {
+      "name": "gelu_/activation/Mul_1",
+      "inputs": [
+        "/vocab_transform/Add_output_0"
+      ],
+      "output": "/activation/Mul_1_output_0",
+      "op": "Gelu",
+      "approximate": "exact",
+      "on_pe": true,
+      "layer_dir": "_gelu_n16d768",
+      "kernel_N": 16,
+      "D": 768,
+      "dtype": "fp16"
+    },
+    {
+      "name": "/vocab_layer_norm/Add_1",
+      "inputs": [
+        "/activation/Mul_1_output_0"
+      ],
+      "output": "/vocab_layer_norm/Add_1_output_0",
+      "op": "LayerNorm",
+      "axis": -1,
+      "epsilon": 9.999999960041972e-13,
+      "layer_dir": "layernorm_1",
+      "on_pe": true,
+      "D": 768,
+      "dtype": "fp16",
+      "kernel_buckets": [
+        16
+      ],
+      "kernel_N": 16
+    },
+    {
+      "name": "/vocab_projector/MatMul",
+      "inputs": [
+        "/vocab_layer_norm/Add_1_output_0"
+      ],
+      "output": "logits",
+      "op": "Gemm",
+      "layer_dir": "gemm_25",
+      "in_dim": 768,
+      "out_dim": 30522,
+      "dtype": "fp16",
+      "on_pe": true,
+      "kernel_kind": "gemm_fp16"
+    }
+  ]
+}
